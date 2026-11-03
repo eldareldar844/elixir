@@ -25,5 +25,5 @@ dependencies {
     implementation("com.google.mlkit:text-recognition-japanese:16.0.0")
     implementation("com.google.mlkit:text-recognition-korean:16.0.0")
     implementation("com.google.mlkit:text-recognition-devanagari:16.0.0")
-    implementation("com.github.adaptech-cz:Tesseract4Android:4.7.0")
+    implementation("com.github.adaptech-cz.Tesseract4Android:tesseract4android:4.7.0")
 }
