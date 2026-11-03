@@ -1,0 +1,39 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&display=swap" rel="stylesheet">
+<style>
+:root{--c:#00f0ff;--b:#0077fe}
+*{box-sizing:border-box;margin:0}
+html,body{background:transparent;height:100%}
+body{font:12px system-ui,sans-serif;color:#fff;padding:2px}
+.w{height:100%;background:rgba(8,14,32,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid rgba(0,240,255,.5);border-radius:10px;padding:7px;box-shadow:0 0 12px rgba(0,119,254,.6),inset 0 0 12px rgba(0,240,255,.08);overflow:hidden}
+.brand{font:800 14px Orbitron,monospace;letter-spacing:3px;color:var(--c);text-shadow:0 0 6px var(--c),0 0 16px var(--b);display:flex;justify-content:space-between;align-items:center}
+.brand small{font:600 9px Orbitron,monospace;color:#8fd;letter-spacing:1px}
+.who{margin:5px 0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.who span{color:var(--c);text-shadow:0 0 6px var(--c)}
+.g{display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+.k{position:relative;border:1px solid rgba(0,240,255,.28);border-radius:6px;background:rgba(0,0,0,.35);padding:2px}
+.k img{width:100%;display:block}
+.k i{position:absolute;right:2px;bottom:2px;font:700 9px Orbitron;font-style:normal;background:#0077fe;border-radius:4px;padding:0 3px;box-shadow:0 0 6px var(--b)}
+.k.evo{border-color:#c0f;box-shadow:0 0 8px #c0f}
+.f{margin-top:5px;display:flex;justify-content:space-between;color:var(--c);font:600 10px Orbitron}
+.st{text-align:center;padding:30px 0;color:#9bd;animation:p 1.4s infinite}
+@keyframes p{50%{opacity:.4}}
+</style></head><body><div class="w">
+<div class="brand"><span>eurus cr</span><small id="mode"></small></div>
+<div id="v"><div class="st">ожидание боя…</div></div>
+</div>
+<script>
+const v=document.getElementById('v'),m=document.getElementById('mode');
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function render(s){
+ if(s.status==='searching'){v.innerHTML='<div class="st">поиск: '+esc(s.nick)+'…</div>';return}
+ if(s.status==='notfound'){v.innerHTML='<div class="st">не найден:<br>'+esc(s.nick)+' / '+esc(s.clan)+'</div>';return}
+ if(s.status==='error'){v.innerHTML='<div class="st">ошибка: '+esc(s.msg)+'</div>';return}
+ if(s.status!=='ok'||!s.deck)return;
+ const d=s.deck;m.textContent=d.mode||'';
+ v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+'</div><div class="g">'+
+ d.cards.map(c=>'<div class="k'+(c.evo?' evo':'')+'"><img src="'+esc(c.icon)+'" alt=""><i>'+esc(c.level)+'</i></div>').join('')+
+ '</div><div class="f"><span>AVG ⚡ '+esc(d.avg)+'</span><span>'+esc((d.towers||[]).join(' / '))+'</span></div>';
+}
+</script></body></html>
