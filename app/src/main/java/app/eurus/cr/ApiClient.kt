@@ -16,20 +16,26 @@ class ApiClient(private val token: String) {
 
     private fun get(path: String): String {
         cache[path]?.let { if (System.currentTimeMillis() - it.first < 300_000) return it.second }
-        val req = Request.Builder().url(base + path).header("Authorization", "Bearer ${token.trim()}").header("User-Agent", "eurus-cr/0.1").header("Accept", "application/json").build()
+        val req = Request.Builder().url(base + path)
+            .header("Authorization", "Bearer ${token.trim()}")
+            .header("User-Agent", "eurus-cr/0.1").header("Accept", "application/json").build()
         http.newCall(req).execute().use { r ->
             val body = r.body!!.string()
             if (!r.isSuccessful) {
                 val why = try { JSONObject(body).optString("reason") + " " + JSONObject(body).optString("message") } catch (_: Exception) { "" }
-                throw RuntimeException("API ${r.code} ${why.trim()}".take(110))
+                throw RuntimeException("API ${r.code} ${why.trim()} $path".take(120))
             }
             cache[path] = System.currentTimeMillis() to body
             return body
         }
     }
 
+    // 404 не считаем фатальной ошибкой: просто «ничего не найдено»
+    private fun getOrNull(path: String): String? =
+        try { get(path) } catch (e: RuntimeException) { if (e.message?.contains("API 404") == true) null else throw e }
+
     private fun sim(a: String, b: String): Double {
-        val x = a.trim().lowercase(); val y = b.trim().lowercase()
+        val x = a.replace(" ", "").trim().lowercase(); val y = b.replace(" ", "").trim().lowercase()
         val m = maxOf(x.length, y.length)
         if (m == 0) return 1.0
         var prev = IntArray(y.length + 1) { it }
@@ -44,19 +50,44 @@ class ApiClient(private val token: String) {
 
     private fun findTag(nick: String, clan: String): String? {
         if (clan.length < 3) return null
-        val clans = JSONObject(get("/clans?name=${enc(clan)}&limit=10")).getJSONArray("items")
+        val queries = listOf(clan, clan.split(" ").maxByOrNull { it.length } ?: clan).filter { it.length >= 3 }.distinct()
         var best = 0.0; var tag: String? = null
-        for (i in 0 until clans.length()) {
-            val c = clans.getJSONObject(i)
-            if (sim(c.getString("name"), clan) < 0.6) continue
-            val ms = JSONObject(get("/clans/${enc(c.getString("tag"))}/members")).getJSONArray("items")
-            for (j in 0 until ms.length()) {
-                val m = ms.getJSONObject(j)
-                val s = sim(m.getString("name"), nick)
-                if (s > best) { best = s; tag = m.getString("tag") }
+        val seen = HashSet<String>()
+        for (q in queries) {
+            val clans = JSONObject(getOrNull("/clans?name=${enc(q)}&limit=10") ?: continue).getJSONArray("items")
+            for (i in 0 until clans.length()) {
+                val c = clans.getJSONObject(i)
+                if (sim(c.getString("name"), clan) < 0.6 || !seen.add(c.getString("tag"))) continue
+                val ms = JSONObject(getOrNull("/clans/${enc(c.getString("tag"))}/members") ?: continue).getJSONArray("items")
+                for (j in 0 until ms.length()) {
+                    val m = ms.getJSONObject(j)
+                    val s = sim(m.getString("name"), nick)
+                    if (s > best) { best = s; tag = m.getString("tag") }
+                }
             }
         }
         return if (best >= 0.7) tag else null
+    }
+
+    // Игрок без клана: официальный API не ищет по нику, поэтому ищем среди топов Path of Legends
+    private fun findTagByNick(nick: String): String? {
+        val paths = listOf(
+            "/locations/global/pathoflegend/players?limit=1000",
+            "/locations/57000000/pathoflegend/players?limit=1000",
+            "/locations/global/rankings/players?limit=1000"
+        )
+        for (p in paths) {
+            val body = getOrNull(p) ?: continue
+            val items = JSONObject(body).getJSONArray("items")
+            var best = 0.0; var tag: String? = null
+            for (i in 0 until items.length()) {
+                val m = items.getJSONObject(i)
+                val s = sim(m.optString("name"), nick)
+                if (s > best) { best = s; tag = m.optString("tag") }
+            }
+            return if (best >= 0.85) tag else null
+        }
+        return null
     }
 
     private fun lastDeck(tag: String): JSONObject? {
@@ -85,20 +116,56 @@ class ApiClient(private val token: String) {
             .put("cards", cards).put("towers", towers)
     }
 
-    // Игрок без клана: официальный API не ищет по нику, поэтому ищем среди топа Path of Legends
-    private fun findTagByNick(nick: String): String? {
-        val items = JSONObject(get("/locations/global/pathoftrophy/rankings/players?limit=1000")).getJSONArray("items")
-        var best = 0.0; var tag: String? = null
-        for (i in 0 until items.length()) {
-            val m = items.getJSONObject(i)
-            val s = sim(m.getString("name"), nick)
-            if (s > best) { best = s; tag = m.getString("tag") }
+    private class Cand(val name: String, val tag: String, val clanName: String, val banned: Boolean)
+
+    private fun parseSearch(text: String): List<Cand> {
+        val tagRe = Regex("^#[0289PYLQGRJCUV]{3,12}$")
+        val clanRe = Regex("^(.+?)\\s+#[0289PYLQGRJCUV]{3,12}$")
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val out = ArrayList<Cand>()
+        for (i in lines.indices) {
+            if (!tagRe.matches(lines[i])) continue
+            if (i >= 2 && tagRe.matches(lines[i - 2]) && !tagRe.matches(lines[i - 1])) continue // тег клана
+            var banned = false
+            var k = i - 1
+            if (k >= 0 && lines[k].equals("Banned", true)) { banned = true; k-- }
+            if (k < 0) continue
+            var name = lines[k]
+            if (name.endsWith(" Banned")) { banned = true; name = name.removeSuffix(" Banned").trim() }
+            val l1 = lines.getOrNull(i + 1)
+            val l2 = lines.getOrNull(i + 2)
+            val clanName = when {
+                l1 == null || tagRe.matches(l1) -> ""
+                clanRe.matches(l1) -> clanRe.find(l1)!!.groupValues[1]
+                l2 != null && tagRe.matches(l2) -> l1
+                else -> ""
+            }
+            out.add(Cand(name, lines[i], clanName, banned))
         }
-        return if (best >= 0.85) tag else null
+        return out
     }
 
-    fun lookup(nick: String, clan: String): JSONObject? {
-        val tag = (if (clan.isBlank()) null else findTag(nick, clan)) ?: findTagByNick(nick)
+    // Выбор игрока из результатов поиска royaleapi.com: совпадение ника + бонус за совпадение клана
+    private fun pickFromSearch(text: String, nick: String, clan: String): String? {
+        var best = 0.0; var tag: String? = null
+        for (x in parseSearch(text)) {
+            if (x.banned) continue
+            var s = sim(x.name, nick)
+            if (s < 0.8) continue
+            val hasClan = x.clanName.isNotEmpty()
+            s += if (clan.isBlank()) { if (!hasClan) 0.3 else 0.0 }
+                 else if (hasClan && sim(x.clanName, clan) >= 0.6) 0.3 else 0.0
+            if (s > best) { best = s; tag = x.tag }
+        }
+        return tag
+    }
+
+    fun lookup(nick: String, clan: String, web: (String) -> String?): JSONObject? {
+        var tag = if (clan.isBlank()) null else findTag(nick, clan)
+        if (tag == null) {
+            val t = web(nick)
+            tag = if (t != null) pickFromSearch(t, nick, clan) else findTagByNick(nick)
+        }
         return tag?.let { lastDeck(it) }
     }
 }

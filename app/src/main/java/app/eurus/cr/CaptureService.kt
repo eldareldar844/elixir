@@ -31,7 +31,11 @@ import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.LinkedBlockingQueue
+import android.webkit.WebViewClient
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -42,6 +46,8 @@ class CaptureService : Service() {
     private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     private var root: View? = null
     private var web: WebView? = null
+    private var searchWeb: WebView? = null
+    @Volatile private var searchLoaded: String? = null
     private var projection: MediaProjection? = null
     private var vd: VirtualDisplay? = null
     private var reader: ImageReader? = null
@@ -97,12 +103,21 @@ class CaptureService : Service() {
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             val html = assets.open("overlay.html").bufferedReader().readText()
             loadDataWithBaseURL("https://eurus.local/", html, "text/html", "utf-8", null)
         }
         web = w
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w) }
+        val sw = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) { searchLoaded = url }
+            }
+        }
+        searchWeb = sw
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(sw) }
         val full = dp(178)
         val lp = WindowManager.LayoutParams(
             dp(220), full, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -150,6 +165,26 @@ class CaptureService : Service() {
         return bmp
     }
 
+    // Скрытое окно открывает поиск royaleapi.com и отдаёт текст страницы (до 10 секунд)
+    private fun fetchSearchText(nick: String): String? {
+        searchLoaded = null
+        val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
+        main.post { searchWeb?.loadUrl(url) }
+        val end = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < end) {
+            Thread.sleep(500)
+            if (searchLoaded == null) continue
+            val box = LinkedBlockingQueue<String>()
+            main.post { searchWeb?.evaluateJavascript("document.body ? document.body.innerText : ''") { box.offer(it ?: "") } }
+            val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
+            val txt = try { JSONArray("[$raw]").getString(0) } catch (e: Exception) { continue }
+            val low = txt.lowercase()
+            if (txt.length > 150 && !low.contains("just a moment") && !low.contains("checking your browser")
+                && !low.contains("verify you are human")) return txt
+        }
+        return null
+    }
+
     private fun push(o: JSONObject) { main.post { web?.evaluateJavascript("render($o)", null) } }
 
     private fun tick() {
@@ -179,7 +214,7 @@ class CaptureService : Service() {
                 doneKey = key
                 push(JSONObject().put("status", "searching").put("nick", nick))
                 try {
-                    val deck = api!!.lookup(nick, clan)
+                    val deck = api!!.lookup(nick, clan) { fetchSearchText(it) }
                     push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck)
                     else JSONObject().put("status", "notfound").put("nick", nick).put("clan", clan))
                 } catch (e: Exception) {
