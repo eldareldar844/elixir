@@ -92,7 +92,7 @@ class CaptureService : Service() {
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         val handle = View(this).apply {
             setBackgroundColor(0x6600F0FF)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(16))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(14))
         }
         val w = WebView(this).apply {
             setBackgroundColor(0)
@@ -103,9 +103,9 @@ class CaptureService : Service() {
         }
         web = w
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w) }
-        val full = dp(250)
+        val full = dp(178)
         val lp = WindowManager.LayoutParams(
-            dp(300), full, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            dp(220), full, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = prefs.getInt("ox", dp(8)); y = prefs.getInt("oy", dp(150)) }
@@ -119,7 +119,7 @@ class CaptureService : Service() {
                 }
                 MotionEvent.ACTION_UP -> {
                     if (moved) prefs.edit().putInt("ox", lp.x).putInt("oy", lp.y).apply()
-                    else { collapsed = !collapsed; lp.height = if (collapsed) dp(16) else full; wm.updateViewLayout(col, lp) }
+                    else { collapsed = !collapsed; lp.height = if (collapsed) dp(14) else full; wm.updateViewLayout(col, lp) }
                 }
             }
             true

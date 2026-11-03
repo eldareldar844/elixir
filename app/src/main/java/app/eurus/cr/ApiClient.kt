@@ -16,10 +16,13 @@ class ApiClient(private val token: String) {
 
     private fun get(path: String): String {
         cache[path]?.let { if (System.currentTimeMillis() - it.first < 300_000) return it.second }
-        val req = Request.Builder().url(base + path).header("Authorization", "Bearer $token").build()
+        val req = Request.Builder().url(base + path).header("Authorization", "Bearer ${token.trim()}").header("User-Agent", "eurus-cr/0.1").header("Accept", "application/json").build()
         http.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) throw RuntimeException("API ${r.code}")
             val body = r.body!!.string()
+            if (!r.isSuccessful) {
+                val why = try { JSONObject(body).optString("reason") + " " + JSONObject(body).optString("message") } catch (_: Exception) { "" }
+                throw RuntimeException("API ${r.code} ${why.trim()}".take(110))
+            }
             cache[path] = System.currentTimeMillis() to body
             return body
         }
