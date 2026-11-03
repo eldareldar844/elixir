@@ -49,8 +49,19 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply {
             text = "ОСТАНОВИТЬ"; setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)) }
         })
-        root.addView(label("Запусти оверлей, затем открой Clash Royale. Окно можно перетащить за верхнюю полоску, тап по ней сворачивает окно.", 12f, "#6a8"))
-        setContentView(root)
+        root.addView(label("Запусти оверлей, затем открой Clash Royale. Окно можно перетащить за верхнюю полоску, тап по ней сворачивает окно.", 12f, "#66aa88"))
+        val cf = java.io.File(filesDir, "crash.txt")
+        if (cf.exists()) {
+            root.addView(label("Последний сбой (сделай скриншот и пришли):", 13f, "#ff6677"))
+            root.addView(TextView(this).apply {
+                text = cf.readText().take(1800); textSize = 9f
+                setTextColor(Color.parseColor("#ffaaaa")); setTextIsSelectable(true)
+            })
+            root.addView(Button(this).apply { text = "Очистить"; setOnClickListener { cf.delete(); recreate() } })
+        }
+        setContentView(android.widget.ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#070b1a")); addView(root)
+        })
     }
 
     private fun start() {

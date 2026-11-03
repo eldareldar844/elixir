@@ -56,6 +56,7 @@ class CaptureService : Service() {
 
     override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
         if (i == null) { stopSelf(); return START_NOT_STICKY }
+        try {
         startFg()
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         api = ApiClient(prefs.getString("token", "") ?: "")
@@ -66,6 +67,10 @@ class CaptureService : Service() {
         if (data == null) { stopSelf(); return START_NOT_STICKY }
         showOverlay()
         startCapture(i.getIntExtra("code", 0), data)
+        } catch (e: Throwable) {
+            try { java.io.File(filesDir, "crash.txt").writeText(android.util.Log.getStackTraceString(e)) } catch (_: Throwable) {}
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
 
