@@ -8,7 +8,7 @@ html,body{background:transparent;height:100%}
 body{font:10px system-ui,sans-serif;color:#fff;padding:2px}
 .w{height:100%;background:rgba(8,14,32,.78);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid rgba(0,240,255,.5);border-radius:10px;padding:5px;box-shadow:0 0 12px rgba(0,119,254,.6),inset 0 0 12px rgba(0,240,255,.08);overflow:hidden}
 .brand{font:800 11px Orbitron,monospace;letter-spacing:2px;color:var(--c);text-shadow:0 0 6px var(--c),0 0 16px var(--b);display:flex;justify-content:space-between;align-items:center}
-.brand small{font:600 7px Orbitron,monospace;color:#8fd;letter-spacing:1px}
+#go{font:700 9px Orbitron,monospace;color:#00f0ff;background:rgba(0,119,254,.35);border:1px solid #00f0ff;border-radius:6px;padding:3px 8px;letter-spacing:1px;box-shadow:0 0 8px #0077fe}#go:active{background:#0077fe}
 .who{margin:3px 0;font-size:10px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .who span{color:var(--c);text-shadow:0 0 6px var(--c)}
 .g{display:grid;grid-template-columns:repeat(4,1fr);gap:3px}
@@ -20,18 +20,18 @@ body{font:10px system-ui,sans-serif;color:#fff;padding:2px}
 .st{text-align:center;padding:20px 0;color:#9bd;animation:p 1.4s infinite}
 @keyframes p{50%{opacity:.4}}
 </style></head><body><div class="w">
-<div class="brand"><span>eurus cr</span><small id="mode"></small></div>
-<div id="v"><div class="st">ожидание боя…</div></div>
+<div class="brand"><span>eurus cr</span><button id="go" onclick="Android.scan()">ПОИСК</button></div>
+<div id="v"><div class="st">нажми ПОИСК, когда виден ник соперника</div></div>
 </div>
 <script>
-const v=document.getElementById('v'),m=document.getElementById('mode');
+const v=document.getElementById('v');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function render(s){
  if(s.status==='searching'){v.innerHTML='<div class="st">поиск: '+esc(s.nick)+'…</div>';return}
  if(s.status==='notfound'){v.innerHTML='<div class="st">не найден:<br>'+esc(s.nick)+' / '+esc(s.clan)+'</div>';return}
  if(s.status==='error'){v.innerHTML='<div class="st">ошибка: '+esc(s.msg)+'</div>';return}
  if(s.status!=='ok'||!s.deck)return;
- const d=s.deck;m.textContent=d.mode||'';
+ const d=s.deck;
  v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+'</div><div class="g">'+
  d.cards.map(c=>'<div class="k'+(c.evo?' evo':'')+'"><img src="'+esc(c.icon)+'" alt=""><i>'+esc(c.level)+'</i></div>').join('')+
  '</div><div class="f"><span>AVG ⚡ '+esc(d.avg)+'</span><span>'+esc((d.towers||[]).join(' / '))+'</span></div>';

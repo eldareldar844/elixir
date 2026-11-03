@@ -103,6 +103,7 @@ class CaptureService : Service() {
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } } }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             val html = assets.open("overlay.html").bufferedReader().readText()
             loadDataWithBaseURL("https://eurus.local/", html, "text/html", "utf-8", null)
@@ -118,7 +119,7 @@ class CaptureService : Service() {
         }
         searchWeb = sw
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(sw) }
-        val full = dp(178)
+        val full = dp(215)
         val lp = WindowManager.LayoutParams(
             dp(220), full, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -154,7 +155,6 @@ class CaptureService : Service() {
         reader = r
         vd = proj.createVirtualDisplay("eurus", dm.widthPixels, dm.heightPixels, dm.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null)
-        exec.scheduleWithFixedDelay({ tick() }, 1000, 700, TimeUnit.MILLISECONDS)
     }
 
     private fun toBitmap(img: Image): Bitmap {
@@ -187,9 +187,20 @@ class CaptureService : Service() {
 
     private fun push(o: JSONObject) { main.post { web?.evaluateJavascript("render($o)", null) } }
 
-    private fun tick() {
+    private val busy = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    // Один поиск по нажатию кнопки: скриншот -> OCR -> поиск игрока -> колода
+    private fun scanOnce() {
+        if (!busy.compareAndSet(false, true)) return
         try {
-            val img = reader?.acquireLatestImage() ?: return
+            push(JSONObject().put("status", "searching").put("nick", "…"))
+            var img: Image? = null
+            for (k in 0 until 8) {
+                img = reader?.acquireLatestImage()
+                if (img != null) break
+                Thread.sleep(150)
+            }
+            if (img == null) { push(JSONObject().put("status", "error").put("msg", "нет кадра экрана, попробуй ещё раз")); return }
             val sw = img.width; val sh = img.height
             val bmp = try { toBitmap(img) } finally { img.close() }
             val x = (region[0] * sw).toInt(); val y = (region[1] * sh).toInt()
@@ -201,28 +212,19 @@ class CaptureService : Service() {
             bmp.recycle(); crop.recycle(); big.recycle()
             val lines = text.lines().map { it.trim() }.filter { it.length >= 2 }
             val nick = lines.getOrNull(0)
-            if (nick == null || nick.length < 3) {
-                if (++emptyTicks > 6) { last = null; stable = 0; doneKey = null }
+            if (nick == null || nick.length < 2) {
+                push(JSONObject().put("status", "error").put("msg", "ник не распознан, нажми ПОИСК в бою"))
                 return
             }
-            emptyTicks = 0
             val clan = lines.getOrNull(1) ?: ""
-            val key = "$nick|$clan"
-            stable = if (key == last) stable + 1 else 1
-            last = key
-            if (stable >= 2 && key != doneKey) {
-                doneKey = key
-                push(JSONObject().put("status", "searching").put("nick", nick))
-                try {
-                    val deck = api!!.lookup(nick, clan) { fetchSearchText(it) }
-                    push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck)
-                    else JSONObject().put("status", "notfound").put("nick", nick).put("clan", clan))
-                } catch (e: Exception) {
-                    push(JSONObject().put("status", "error").put("msg", e.message ?: "ошибка"))
-                }
-            }
+            push(JSONObject().put("status", "searching").put("nick", nick))
+            val deck = api!!.lookup(nick, clan) { fetchSearchText(it) }
+            push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck)
+            else JSONObject().put("status", "notfound").put("nick", nick).put("clan", clan))
         } catch (e: Exception) {
-            // пропускаем кадр
+            push(JSONObject().put("status", "error").put("msg", e.message ?: "ошибка"))
+        } finally {
+            busy.set(false)
         }
     }
 
