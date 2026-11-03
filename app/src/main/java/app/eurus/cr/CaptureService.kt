@@ -27,10 +27,6 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.LinearLayout
-import com.google.android.gms.tasks.Tasks
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -43,7 +39,7 @@ class CaptureService : Service() {
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadScheduledExecutor()
-    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val ocr by lazy { Ocr(java.io.File(filesDir, "tess")) }
     private var root: View? = null
     private var web: WebView? = null
     private var searchWeb: WebView? = null
@@ -73,6 +69,7 @@ class CaptureService : Service() {
         if (data == null) { stopSelf(); return START_NOT_STICKY }
         showOverlay()
         startCapture(i.getIntExtra("code", 0), data)
+        Thread { try { ocr.ensureTessData() } catch (_: Throwable) {} }.start() // словари кириллицы/арабского, один раз
         } catch (e: Throwable) {
             try { java.io.File(filesDir, "crash.txt").writeText(android.util.Log.getStackTraceString(e)) } catch (_: Throwable) {}
             stopSelf()
@@ -185,7 +182,27 @@ class CaptureService : Service() {
         return null
     }
 
-    private fun push(o: JSONObject) { main.post { web?.evaluateJavascript("render($o)", null) } }
+    private fun push(o: JSONObject) {
+        val js = o.toString().replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        main.post { web?.evaluateJavascript("render($js)", null) }
+    }
+
+    // Пустой серый значок клана (у игрока без клана) vs цветной значок. Не зависит от языка игры.
+    // Пороги проверены на скриншотах 1080x2400: пустой ~0.1 цветных пикселей, настоящий ~0.58.
+    private fun badgeEmpty(bmp: Bitmap, sw: Int, sh: Int): Boolean {
+        val x0 = (0.005f * sw).toInt(); val x1 = (0.085f * sw).toInt()
+        val y0 = (0.045f * sh).toInt(); val y1 = (0.085f * sh).toInt()
+        var n = 0; var colorful = 0; var bright = 0
+        for (yy in y0 until y1 step 2) for (xx in x0 until x1 step 2) {
+            val c = bmp.getPixel(xx, yy)
+            val r = c shr 16 and 255; val g = c shr 8 and 255; val b = c and 255
+            val mx = maxOf(r, g, b); val mn = minOf(r, g, b)
+            n++
+            if (mx > 127 && (mx - mn) * 100 > 45 * mx) colorful++
+            if (mx > 204) bright++
+        }
+        return n > 0 && colorful * 100 < 25 * n && bright * 100 < 10 * n
+    }
 
     private val busy = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -207,20 +224,31 @@ class CaptureService : Service() {
             val cw = ((region[2] - region[0]) * sw).toInt().coerceAtLeast(10)
             val ch = ((region[3] - region[1]) * sh).toInt().coerceAtLeast(10)
             val crop = Bitmap.createBitmap(bmp, x, y, minOf(cw, sw - x), minOf(ch, sh - y))
-            val big = Bitmap.createScaledBitmap(crop, crop.width * 2, crop.height * 2, true)
-            val text = Tasks.await(recognizer.process(InputImage.fromBitmap(big, 0))).text
-            bmp.recycle(); crop.recycle(); big.recycle()
-            val lines = text.lines().map { it.trim() }.filter { it.length >= 2 }
-            val nick = lines.getOrNull(0)
-            if (nick == null || nick.length < 2) {
-                push(JSONObject().put("status", "error").put("msg", "ник не распознан, нажми ПОИСК в бою"))
+            val noBadge = badgeEmpty(bmp, sw, sh)
+            bmp.recycle()
+            // Верхняя половина области = ник, нижняя = клан («Не в клане» у игрока без клана)
+            val half = (crop.height / 2).coerceAtLeast(1)
+            val nickStrip = Bitmap.createBitmap(crop, 0, 0, crop.width, half)
+            val clanStrip = Bitmap.createBitmap(crop, 0, half, crop.width, (crop.height - half).coerceAtLeast(1))
+            crop.recycle()
+            val nickR = ocr.read(nickStrip); val clanR = ocr.read(clanStrip)
+            nickStrip.recycle(); clanStrip.recycle()
+
+            val noClan = noBadge || TextUtil.isNoClan(clanR.raw)
+            // «Не в клане» никогда не считаем ни ником, ни кланом
+            val nicks = nickR.candidates.filterNot { TextUtil.isNoClan(listOf(it)) }
+            val clans = if (noClan) emptyList() else clanR.candidates.filterNot { TextUtil.isNoClan(listOf(it)) }
+            val hint = if (ocr.tessReady()) "" else "кириллица/арабский: словари ещё скачиваются"
+            if (nicks.isEmpty()) {
+                push(JSONObject().put("status", "error").put("hint", hint)
+                    .put("msg", "ник не распознан (возможно, только эмодзи/символы). Нажми ПОИСК ещё раз"))
                 return
             }
-            val clan = lines.getOrNull(1) ?: ""
-            push(JSONObject().put("status", "searching").put("nick", nick))
-            val deck = api!!.lookup(nick, clan) { fetchSearchText(it) }
+            push(JSONObject().put("status", "searching").put("nick", nicks[0]))
+            val deck = api!!.lookup(nicks, clans) { fetchSearchText(it) }
             push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck)
-            else JSONObject().put("status", "notfound").put("nick", nick).put("clan", clan))
+            else JSONObject().put("status", "notfound").put("nick", nicks[0])
+                .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint))
         } catch (e: Exception) {
             push(JSONObject().put("status", "error").put("msg", e.message ?: "ошибка"))
         } finally {
@@ -230,6 +258,7 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         exec.shutdownNow()
+        try { ocr.close() } catch (_: Throwable) {}
         vd?.release(); reader?.close(); projection?.stop()
         root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         super.onDestroy()

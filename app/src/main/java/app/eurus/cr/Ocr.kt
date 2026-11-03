@@ -1,0 +1,165 @@
+package app.eurus.cr
+
+import android.graphics.Bitmap
+import com.googlecode.tesseract.android.TessBaseAPI
+import com.google.android.gms.tasks.Task
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions
+import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
+import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+/**
+ * ML Kit умеет: латиница, китайский, японский, корейский, деванагари (офлайн).
+ * Кириллицу и арабский ML Kit не умеет, их читает Tesseract (словари скачиваются один раз при первом запуске).
+ */
+class Ocr(private val dir: File) {
+    class Result(
+        /** Варианты ника/клана от самого вероятного к менее вероятному (до 3 штук). */
+        val candidates: List<String>,
+        /** Сырой текст от всех распознавателей (для проверки «Не в клане»). */
+        val raw: List<String>
+    )
+
+    private val latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    private val zh by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
+    private val ja by lazy { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
+    private val ko by lazy { TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()) }
+    private val dv by lazy { TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build()) }
+
+    // ---------- Tesseract: кириллица + арабский (+ eng, чтобы латиницу не читал как кириллицу) ----------
+    // Чтобы добавить алфавит (укр, фарси, тайский, иврит, греческий): допиши код в tessLangs, например "ukr", "fas", "tha", "heb", "ell".
+    private val tessLangs = listOf("rus", "ara", "eng")
+    private val tessLangString get() = tessLangs.joinToString("+")
+    private var api: TessBaseAPI? = null
+
+    private fun dataFile(lang: String) = File(dir, "tessdata/$lang.traineddata")
+
+    fun tessReady(): Boolean = tessLangs.all { dataFile(it).length() > 100_000 }
+
+    /** Скачивает словари Tesseract (около 10 МБ, один раз). Вызывать не из главного потока. */
+    fun ensureTessData() {
+        val http = OkHttpClient.Builder().callTimeout(120, TimeUnit.SECONDS).build()
+        for (lang in tessLangs) {
+            val f = dataFile(lang)
+            if (f.length() > 100_000) continue
+            try {
+                f.parentFile?.mkdirs()
+                val url = "https://github.com/tesseract-ocr/tessdata_fast/raw/main/$lang.traineddata"
+                http.newCall(Request.Builder().url(url).build()).execute().use { r ->
+                    if (!r.isSuccessful) return@use
+                    val part = File(f.path + ".part")
+                    r.body!!.byteStream().use { inp -> part.outputStream().use { out -> inp.copyTo(out) } }
+                    if (part.length() > 100_000) part.renameTo(f) else part.delete()
+                }
+            } catch (_: Exception) { /* попробуем при следующем запуске */ }
+        }
+    }
+
+    private fun gray(src: Bitmap): List<Bitmap> {
+        val s = 3
+        val big = Bitmap.createScaledBitmap(src, src.width * s, src.height * s, true)
+        val w = big.width; val h = big.height
+        val px = IntArray(w * h); big.getPixels(px, 0, w, 0, 0, w, h); big.recycle()
+        val g = IntArray(w * h); val hist = IntArray(256)
+        for (i in px.indices) {
+            val c = px[i]
+            val v = ((c shr 16 and 255) * 299 + (c shr 8 and 255) * 587 + (c and 255) * 114) / 1000
+            g[i] = v; hist[v]++
+        }
+        // порог Оцу
+        val total = w * h; var sum = 0L
+        for (i in 0..255) sum += i.toLong() * hist[i]
+        var wB = 0; var sumB = 0L; var maxV = -1.0; var t = 127
+        for (i in 0..255) {
+            wB += hist[i]; if (wB == 0) continue
+            val wF = total - wB; if (wF == 0) break
+            sumB += i.toLong() * hist[i]
+            val mB = sumB.toDouble() / wB; val mF = (sum - sumB).toDouble() / wF
+            val v = wB.toDouble() * wF * (mB - mF) * (mB - mF)
+            if (v > maxV) { maxV = v; t = i }
+        }
+        fun mk(f: (Int) -> Int): Bitmap {
+            val o = IntArray(w * h) { val v = f(g[it]); (0xFF shl 24) or (v shl 16) or (v shl 8) or v }
+            return Bitmap.createBitmap(o, w, h, Bitmap.Config.ARGB_8888)
+        }
+        // светлый текст на тёмном фоне -> тёмный на светлом, плюс два запасных варианта
+        return listOf(mk { 255 - it }, mk { if (it > t) 0 else 255 }, mk { if (it > t) 255 else 0 })
+    }
+
+    /** (текст, уверенность 0..100) или null, если словари ещё не скачаны. */
+    private fun tess(strip: Bitmap): Pair<String, Int>? {
+        if (!tessReady()) return null
+        synchronized(this) {
+            val a = api ?: TessBaseAPI().also {
+                if (!it.init(dir.absolutePath, tessLangString)) { it.recycle(); return null }
+                it.setPageSegMode(TessBaseAPI.PageSegMode.PSM_SINGLE_LINE)
+                api = it
+            }
+            var best: Pair<String, Int>? = null
+            for (v in gray(strip)) {
+                try {
+                    a.setImage(v)
+                    val t = (a.getUTF8Text() ?: "").replace(Regex("\\s+"), " ").trim()
+                    val c = a.getMeanConfidence()
+                    if (t.isNotEmpty() && (best == null || c > best.second)) best = t to c
+                } catch (_: Exception) {
+                } finally { a.clear(); v.recycle() }
+            }
+            return best
+        }
+    }
+
+    // ---------- главный вход ----------
+    private fun clean(t: String) = t.replace(Regex("\\s+"), " ").trim()
+
+    /** Одна строка (ник или название клана) -> варианты текста. */
+    fun read(strip: Bitmap): Result {
+        val big = Bitmap.createScaledBitmap(strip, strip.width * 2, strip.height * 2, true)
+        val img = InputImage.fromBitmap(big, 0)
+        val tasks: Map<String, Task<Text>> = linkedMapOf(
+            "lat" to latin.process(img), "zh" to zh.process(img), "ja" to ja.process(img),
+            "ko" to ko.process(img), "dv" to dv.process(img)
+        )
+        val txt = tasks.mapValues { (_, t) ->
+            try { clean(Tasks.await(t, 8, TimeUnit.SECONDS).text) } catch (_: Exception) { "" }
+        }
+        big.recycle()
+        val tr = try { tess(strip) } catch (_: Throwable) { null }
+
+        val lat = txt["lat"].orEmpty(); val zhT = txt["zh"].orEmpty(); val jaT = txt["ja"].orEmpty()
+        val koT = txt["ko"].orEmpty(); val dvT = txt["dv"].orEmpty()
+
+        val ordered = ArrayList<String>()
+        // 1) Tesseract уверенно увидел кириллицу/арабский
+        if (tr != null && tr.second >= 60 && TextUtil.hasCyrArab(tr.first)) ordered.add(tr.first)
+        // 2) азиатские алфавиты (только если их буквы составляют заметную долю текста)
+        if (TextUtil.hasHangul(koT)) ordered.add(koT)
+        if (TextUtil.hasKana(jaT)) ordered.add(jaT)
+        if (TextUtil.hasHan(zhT) && !TextUtil.hasKana(zhT)) ordered.add(zhT)
+        if (TextUtil.hasDeva(dvT)) ordered.add(dvT)
+        // 3) латиница
+        ordered.add(lat)
+        // 4) всё остальное от Tesseract
+        if (tr != null) ordered.add(tr.first)
+
+        val seen = HashSet<String>()
+        val cands = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }.take(3)
+        val raw = listOf(lat, zhT, jaT, koT, dvT, tr?.first.orEmpty()).filter { it.isNotBlank() }
+        return Result(cands, raw)
+    }
+
+    fun close() {
+        try { latin.close() } catch (_: Throwable) {}
+        for (r in listOf(zh, ja, ko, dv)) try { r.close() } catch (_: Throwable) {}
+        synchronized(this) { try { api?.recycle() } catch (_: Throwable) {}; api = null }
+    }
+}

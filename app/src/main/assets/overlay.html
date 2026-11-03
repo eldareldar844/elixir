@@ -28,8 +28,8 @@ const v=document.getElementById('v');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function render(s){
  if(s.status==='searching'){v.innerHTML='<div class="st">поиск: '+esc(s.nick)+'…</div>';return}
- if(s.status==='notfound'){v.innerHTML='<div class="st">не найден:<br>'+esc(s.nick)+' / '+esc(s.clan)+'</div>';return}
- if(s.status==='error'){v.innerHTML='<div class="st">ошибка: '+esc(s.msg)+'</div>';return}
+ if(s.status==='notfound'){v.innerHTML='<div class="st">не найден:<br>'+esc(s.nick)+(s.noClan?' · без клана':(s.clan?' / '+esc(s.clan):''))+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+'</div>';return}
+ if(s.status==='error'){v.innerHTML='<div class="st">ошибка: '+esc(s.msg)+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+'</div>';return}
  if(s.status!=='ok'||!s.deck)return;
  const d=s.deck;
  v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+'</div><div class="g">'+
