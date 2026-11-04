@@ -9,14 +9,26 @@ android {
         applicationId = "app.eurus.cr"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 4
+        versionName = "0.4"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // Постоянная подпись: обновления ставятся поверх, а ID телефона для активации не меняется между сборками
+    signingConfigs {
+        create("eurus") {
+            storeFile = rootProject.file("eurus.keystore")
+            storePassword = "eurus-cr-2026"
+            keyAlias = "eurus"
+            keyPassword = "eurus-cr-2026"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("eurus") }
+    }
 }
 dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -25,5 +37,5 @@ dependencies {
     implementation("com.google.mlkit:text-recognition-japanese:16.0.0")
     implementation("com.google.mlkit:text-recognition-korean:16.0.0")
     implementation("com.google.mlkit:text-recognition-devanagari:16.0.0")
-    implementation("com.github.adaptech-cz.Tesseract4Android:tesseract4android:4.7.0")
+    implementation("cz.adaptech.tesseract4android:tesseract4android:4.7.0")
 }

@@ -60,6 +60,7 @@ class CaptureService : Service() {
         if (i == null) { stopSelf(); return START_NOT_STICKY }
         try {
         startFg()
+        if (!License.isActivated(this)) { stopSelf(); return START_NOT_STICKY }
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         api = ApiClient(prefs.getString("token", "") ?: "")
         prefs.getString("region", null)?.split(",")?.mapNotNull { it.trim().toFloatOrNull() }
@@ -79,9 +80,9 @@ class CaptureService : Service() {
 
     private fun startFg() {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("eurus", "eurus cr", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(NotificationChannel("eurus", "@eurusdeck", NotificationManager.IMPORTANCE_LOW))
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = Notification.Builder(this, "eurus").setContentTitle("eurus cr работает")
+        val n = Notification.Builder(this, "eurus").setContentTitle("@eurusdeck работает")
             .setContentText("Нажми, чтобы открыть и остановить").setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentIntent(pi).build()
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)

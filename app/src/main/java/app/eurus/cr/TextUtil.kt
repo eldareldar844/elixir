@@ -17,11 +17,23 @@ object TextUtil {
 
     private fun cps(s: String): IntArray = s.codePoints().toArray()
 
-    /** Только буквы и цифры любого алфавита, NFKC (𝓔𝓾𝓻𝓾𝓼 -> eurus), нижний регистр. Эмодзи/символы/пробелы выброшены. */
+    // Символы, которые в никах стоят вместо букв (OCR читает $ как S, © как C): считаем их буквами.
+    private val SYM: Map<Int, Int> = mapOf(
+        '$'.code to 's'.code, '\u00A9'.code to 'c'.code, '@'.code to 'a'.code, '\u20AC'.code to 'e'.code,
+        '\u00A3'.code to 'l'.code, '\u00A5'.code to 'y'.code, '\u00A2'.code to 'c'.code, '\u00A7'.code to 's'.code
+    )
+
+    // Мелкие значки-суффиксы (™ ℠ ®) OCR обычно не видит, поэтому выбрасываем их до нормализации (иначе NFKC превратит ™ в «TM»).
+    private fun stripMarks(s: String) = s.replace("\u2122", "").replace("\u2120", "").replace("\u00AE", "")
+
+    /** Только буквы и цифры любого алфавита, NFKC (𝓔𝓾𝓻𝓾𝓼 -> eurus), нижний регистр. $ © @ € £ ¥ читаются как буквы, ™ ® и эмодзи выброшены. */
     fun core(s: String): String {
-        val n = Normalizer.normalize(s, Normalizer.Form.NFKC).lowercase(Locale.ROOT)
+        val n = Normalizer.normalize(stripMarks(s), Normalizer.Form.NFKC).lowercase(Locale.ROOT)
         val sb = StringBuilder()
-        for (cp in cps(n)) if (Character.isLetterOrDigit(cp)) sb.appendCodePoint(cp)
+        for (cp in cps(n)) {
+            val m = SYM[cp] ?: cp
+            if (Character.isLetterOrDigit(m)) sb.appendCodePoint(m)
+        }
         return sb.toString()
     }
 
@@ -90,7 +102,7 @@ object TextUtil {
 
     /** Строка для поиска: буквы/цифры любых алфавитов, всё остальное -> пробел. null, если искать нечего. */
     fun searchQuery(s: String): String? {
-        val n = Normalizer.normalize(s, Normalizer.Form.NFKC)
+        val n = Normalizer.normalize(stripMarks(s), Normalizer.Form.NFKC)
         val sb = StringBuilder(); var space = true
         for (cp in cps(n)) {
             if (Character.isLetterOrDigit(cp)) { sb.appendCodePoint(cp); space = false }

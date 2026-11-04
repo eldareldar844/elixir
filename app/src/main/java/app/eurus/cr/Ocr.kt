@@ -109,7 +109,7 @@ class Ocr(private val dir: File) {
                 try {
                     a.setImage(v)
                     val t = (a.getUTF8Text() ?: "").replace(Regex("\\s+"), " ").trim()
-                    val c = a.meanConfidence()
+                    val c = a.getMeanConfidence()
                     if (t.isNotEmpty() && (best == null || c > best.second)) best = t to c
                 } catch (_: Exception) {
                 } finally { a.clear(); v.recycle() }

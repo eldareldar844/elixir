@@ -31,7 +31,36 @@ class MainActivity : Activity() {
         fun label(t: String, size: Float, color: String) = TextView(this).apply {
             text = t; textSize = size; setTextColor(Color.parseColor(color))
         }
-        root.addView(label("eurus cr", 30f, "#00f0ff"))
+        root.addView(label("tg: @eurusdeck", 26f, "#00f0ff"))
+        if (License.isActivated(this)) {
+            root.addView(label("Активировано", 12f, "#66aa88"))
+        } else {
+            root.addView(label("Активация", 16f, "#ff6677"))
+            root.addView(label("Отправь этот ID продавцу и вставь полученный код:", 12f, "#8fd8ff"))
+            root.addView(TextView(this).apply {
+                text = License.prettyId(this@MainActivity); textSize = 22f
+                setTextColor(Color.parseColor("#00f0ff")); setTextIsSelectable(true)
+            })
+            root.addView(Button(this).apply {
+                text = "КОПИРОВАТЬ ID"
+                setOnClickListener {
+                    val cm = getSystemService(android.content.ClipboardManager::class.java)
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("id", License.prettyId(this@MainActivity)))
+                    Toast.makeText(this@MainActivity, "ID скопирован", Toast.LENGTH_SHORT).show()
+                }
+            })
+            val codeInput = EditText(this).apply {
+                setTextColor(Color.WHITE); setHintTextColor(Color.GRAY); hint = "код активации"
+            }
+            root.addView(codeInput)
+            root.addView(Button(this).apply {
+                text = "АКТИВИРОВАТЬ"
+                setOnClickListener {
+                    if (License.activate(this@MainActivity, codeInput.text.toString())) recreate()
+                    else Toast.makeText(this@MainActivity, "Неверный код", Toast.LENGTH_SHORT).show()
+                }
+            })
+        }
         root.addView(label("Токен Clash Royale API", 13f, "#8fd8ff"))
         token = EditText(this).apply {
             setText(prefs.getString("token", "")); setTextColor(Color.WHITE)
@@ -65,6 +94,10 @@ class MainActivity : Activity() {
     }
 
     private fun start() {
+        if (!License.isActivated(this)) {
+            Toast.makeText(this, "Сначала активируй приложение", Toast.LENGTH_LONG).show()
+            return
+        }
         prefs.edit().putString("token", token.text.toString().trim())
             .putString("region", region.text.toString().trim()).apply()
         if (!Settings.canDrawOverlays(this)) {
