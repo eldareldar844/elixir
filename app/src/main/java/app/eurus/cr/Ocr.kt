@@ -26,7 +26,9 @@ class Ocr(private val dir: File) {
         /** Варианты ника/клана от самого вероятного к менее вероятному (до 3 штук). */
         val candidates: List<String>,
         /** Сырой текст от всех распознавателей (для проверки «Не в клане»). */
-        val raw: List<String>
+        val raw: List<String>,
+        /** Чтение уверенное, повторный кадр не нужен. */
+        val sure: Boolean = false
     )
 
     private val latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -95,8 +97,8 @@ class Ocr(private val dir: File) {
         return listOf(mk { 255 - it }, mk { if (it > t) 0 else 255 }, mk { if (it > t) 255 else 0 })
     }
 
-    /** (текст, уверенность 0..100) или null, если словари ещё не скачаны. */
-    private fun tess(strip: Bitmap): Pair<String, Int>? {
+    /** (текст, уверенность 0..100) или null, если словари ещё не скачаны. Сначала один вариант картинки, остальные только если уверенность низкая или deep. */
+    private fun tess(strip: Bitmap, deep: Boolean): Pair<String, Int>? {
         if (!tessReady()) return null
         synchronized(this) {
             val a = api ?: TessBaseAPI().also {
@@ -105,14 +107,22 @@ class Ocr(private val dir: File) {
                 api = it
             }
             var best: Pair<String, Int>? = null
-            for (v in gray(strip)) {
-                try {
-                    a.setImage(v)
-                    val t = (a.getUTF8Text() ?: "").replace(Regex("\\s+"), " ").trim()
-                    val c = a.meanConfidence()
-                    if (t.isNotEmpty() && (best == null || c > best.second)) best = t to c
-                } catch (_: Exception) {
-                } finally { a.clear(); v.recycle() }
+            val vs = gray(strip)
+            for (i in vs.indices) {
+                val v = vs[i]
+                val cur = best
+                val skip = i > 0 && !deep && cur != null && cur.second >= 60
+                if (!skip) {
+                    try {
+                        a.setImage(v)
+                        val t = (a.getUTF8Text() ?: "").replace(Regex("\\s+"), " ").trim()
+                        val c = a.meanConfidence()
+                        val now = best
+                        if (t.isNotEmpty() && (now == null || c > now.second)) best = t to c
+                    } catch (_: Exception) {
+                    } finally { a.clear() }
+                }
+                v.recycle()
             }
             return best
         }
@@ -121,40 +131,60 @@ class Ocr(private val dir: File) {
     // ---------- главный вход ----------
     private fun clean(t: String) = t.replace(Regex("\\s+"), " ").trim()
 
-    /** Одна строка (ник или название клана) -> варианты текста. */
-    fun read(strip: Bitmap): Result {
+    /**
+     * Одна строка (ник или название клана) -> варианты текста.
+     * Порядок: уверенная кириллица/арабский, чистая латиница, азиатские алфавиты, остальное.
+     * retry = повторная попытка по другому кадру: латинскому распознавателю дополнительно отдаём обработанные картинки.
+     */
+    fun read(strip: Bitmap, retry: Boolean = false): Result {
+        // Tesseract работает параллельно с ML Kit
+        val trRef = java.util.concurrent.atomic.AtomicReference<Pair<String, Int>?>(null)
+        val tth = Thread { try { trRef.set(tess(strip, retry)) } catch (_: Throwable) {} }
+        tth.start()
+
         val big = Bitmap.createScaledBitmap(strip, strip.width * 2, strip.height * 2, true)
         val img = InputImage.fromBitmap(big, 0)
         val tasks: Map<String, Task<Text>> = linkedMapOf(
             "lat" to latin.process(img), "zh" to zh.process(img), "ja" to ja.process(img),
             "ko" to ko.process(img), "dv" to dv.process(img)
         )
+        val vars: List<Bitmap> = if (retry) gray(strip) else emptyList()
+        val extraTasks = ArrayList<Task<Text>>()
+        if (retry) for (i in 0..1) extraTasks.add(latin.process(InputImage.fromBitmap(vars[i], 0)))
+
         val txt = tasks.mapValues { (_, t) ->
             try { clean(Tasks.await(t, 8, TimeUnit.SECONDS).text) } catch (_: Exception) { "" }
         }
-        big.recycle()
-        val tr = try { tess(strip) } catch (_: Throwable) { null }
+        val extra = extraTasks.map { t -> try { clean(Tasks.await(t, 8, TimeUnit.SECONDS).text) } catch (_: Exception) { "" } }
+        big.recycle(); for (v in vars) v.recycle()
+        try { tth.join(8000) } catch (_: Exception) {}
+        val tr = trRef.get()
 
         val lat = txt["lat"].orEmpty(); val zhT = txt["zh"].orEmpty(); val jaT = txt["ja"].orEmpty()
         val koT = txt["ko"].orEmpty(); val dvT = txt["dv"].orEmpty()
+        val latClean = TextUtil.isCleanLatin(lat)
+        val tessSure = tr != null && tr.second >= 60 && TextUtil.hasCyrArab(tr.first)
 
         val ordered = ArrayList<String>()
         // 1) Tesseract уверенно увидел кириллицу/арабский
-        if (tr != null && tr.second >= 60 && TextUtil.hasCyrArab(tr.first)) ordered.add(tr.first)
-        // 2) азиатские алфавиты (только если их буквы составляют заметную долю текста)
-        if (TextUtil.hasHangul(koT)) ordered.add(koT)
-        if (TextUtil.hasKana(jaT)) ordered.add(jaT)
-        if (TextUtil.hasHan(zhT) && !TextUtil.hasKana(zhT)) ordered.add(zhT)
-        if (TextUtil.hasDeva(dvT)) ordered.add(dvT)
-        // 3) латиница
-        ordered.add(lat)
-        // 4) всё остальное от Tesseract
+        if (tessSure && tr != null) ordered.add(tr.first)
+        // 2) чистая латиница: самый частый случай, она идёт раньше азиатских алфавитов (их распознаватели на латинице любят выдавать мусор)
+        if (latClean) ordered.add(lat)
+        for (x in extra) if (TextUtil.isCleanLatin(x)) ordered.add(x)
+        // 3) азиатские алфавиты (заметная доля букв, без смеси разных алфавитов)
+        if (TextUtil.hasHangul(koT) && !TextUtil.mixedScripts(koT)) ordered.add(koT)
+        if (TextUtil.hasKana(jaT) && !TextUtil.mixedScripts(jaT)) ordered.add(jaT)
+        if (TextUtil.hasHan(zhT) && !TextUtil.hasKana(zhT) && !TextUtil.mixedScripts(zhT)) ordered.add(zhT)
+        if (TextUtil.hasDeva(dvT) && !TextUtil.mixedScripts(dvT)) ordered.add(dvT)
+        // 4) латиница, даже если она нечистая, и всё остальное от Tesseract
+        if (!latClean) ordered.add(lat)
         if (tr != null) ordered.add(tr.first)
 
         val seen = HashSet<String>()
-        val cands = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }.take(3)
+        val cands = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }.take(4)
         val raw = listOf(lat, zhT, jaT, koT, dvT, tr?.first.orEmpty()).filter { it.isNotBlank() }
-        return Result(cands, raw)
+        val sure = tessSure || (latClean && TextUtil.core(lat).length >= 3)
+        return Result(cands, raw, sure)
     }
 
     fun close() {

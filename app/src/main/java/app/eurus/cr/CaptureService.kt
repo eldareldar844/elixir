@@ -44,6 +44,7 @@ class CaptureService : Service() {
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadScheduledExecutor()
+    private val ioPool = Executors.newFixedThreadPool(2)
     private val ocr by lazy { Ocr(java.io.File(filesDir, "tess")) }
     private var root: View? = null
     private var web: WebView? = null
@@ -127,7 +128,7 @@ class CaptureService : Service() {
         }
         searchWeb = sw
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(sw) }
-        val full = dp(215)
+        val full = dp(228)
         val lp = WindowManager.LayoutParams(
             dp(220), full, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -305,7 +306,47 @@ class CaptureService : Service() {
 
     private val busy = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    // Один поиск по нажатию кнопки: скриншот -> OCR -> поиск игрока -> колода
+    private class Frame(val nick: Bitmap, val clan: Bitmap, val noBadge: Boolean)
+
+    // Один кадр экрана -> полоски ника и клана (+ есть ли значок клана)
+    private fun grabStrips(): Frame? {
+        var img: Image? = null
+        for (k in 0 until 8) {
+            img = reader?.acquireLatestImage()
+            if (img != null) break
+            Thread.sleep(150)
+        }
+        if (img == null) return null
+        val sw = img.width; val sh = img.height
+        val bmp = try { toBitmap(img) } finally { img.close() }
+        val x = (region[0] * sw).toInt(); val y = (region[1] * sh).toInt()
+        val cw = ((region[2] - region[0]) * sw).toInt().coerceAtLeast(10)
+        val ch = ((region[3] - region[1]) * sh).toInt().coerceAtLeast(10)
+        val crop = Bitmap.createBitmap(bmp, x, y, minOf(cw, sw - x), minOf(ch, sh - y))
+        val noBadge = badgeEmpty(bmp, sw, sh)
+        bmp.recycle()
+        // Верхняя половина области = ник, нижняя = клан («Не в клане» у игрока без клана)
+        val half = (crop.height / 2).coerceAtLeast(1)
+        val nickStrip = Bitmap.createBitmap(crop, 0, 0, crop.width, half)
+        val clanStrip = Bitmap.createBitmap(crop, 0, half, crop.width, (crop.height - half).coerceAtLeast(1))
+        crop.recycle()
+        return Frame(nickStrip, clanStrip, noBadge)
+    }
+
+    // Объединяет варианты из нескольких кадров: чаще встречающиеся выше, при равенстве сохраняется исходный порядок
+    private fun mergeCands(lists: List<List<String>>): List<String> {
+        val first = LinkedHashMap<String, String>()
+        val count = HashMap<String, Int>()
+        for (l in lists) for (c in l) {
+            val k = TextUtil.skeleton(c)
+            if (k.isEmpty()) continue
+            if (!first.containsKey(k)) first[k] = c
+            count[k] = (count[k] ?: 0) + 1
+        }
+        return first.keys.sortedByDescending { count[it] ?: 0 }.map { first[it].orEmpty() }.take(4)
+    }
+
+    // Один поиск по нажатию кнопки: кадр -> чтение ника и клана -> поиск игрока -> колода
     private fun scanOnce() {
         if (!busy.compareAndSet(false, true)) return
         try {
@@ -319,33 +360,40 @@ class CaptureService : Service() {
                 return
             }
             push(JSONObject().put("status", "searching").put("nick", "…"))
-            var img: Image? = null
-            for (k in 0 until 8) {
-                img = reader?.acquireLatestImage()
-                if (img != null) break
-                Thread.sleep(150)
+            val t0 = System.currentTimeMillis()
+            val nickLists = ArrayList<List<String>>()
+            val clanLists = ArrayList<List<String>>()
+            val clanRaw = ArrayList<String>()
+            var noBadge = false
+            var gotFrame = false
+            // До трёх кадров: следующий берём, только если ник прочитан неуверенно
+            for (attempt in 0 until 3) {
+                val fr = grabStrips()
+                if (fr == null) {
+                    if (!gotFrame) {
+                        push(JSONObject().put("status", "error").put("msg", "нет кадра экрана, попробуй ещё раз"))
+                        return
+                    }
+                    break
+                }
+                gotFrame = true
+                if (attempt == 0) noBadge = fr.noBadge
+                val retry = attempt > 0
+                val needClan = !noBadge && (attempt == 0 || clanLists.all { it.isEmpty() })
+                val clanF = if (needClan) ioPool.submit(java.util.concurrent.Callable { ocr.read(fr.clan, retry) }) else null
+                val nickR = ocr.read(fr.nick, retry)
+                val clanR = try { clanF?.get(20, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                fr.nick.recycle(); fr.clan.recycle()
+                nickLists.add(nickR.candidates)
+                if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw) }
+                if (nickR.sure) break
+                Thread.sleep(200)
             }
-            if (img == null) { push(JSONObject().put("status", "error").put("msg", "нет кадра экрана, попробуй ещё раз")); return }
-            val sw = img.width; val sh = img.height
-            val bmp = try { toBitmap(img) } finally { img.close() }
-            val x = (region[0] * sw).toInt(); val y = (region[1] * sh).toInt()
-            val cw = ((region[2] - region[0]) * sw).toInt().coerceAtLeast(10)
-            val ch = ((region[3] - region[1]) * sh).toInt().coerceAtLeast(10)
-            val crop = Bitmap.createBitmap(bmp, x, y, minOf(cw, sw - x), minOf(ch, sh - y))
-            val noBadge = badgeEmpty(bmp, sw, sh)
-            bmp.recycle()
-            // Верхняя половина области = ник, нижняя = клан («Не в клане» у игрока без клана)
-            val half = (crop.height / 2).coerceAtLeast(1)
-            val nickStrip = Bitmap.createBitmap(crop, 0, 0, crop.width, half)
-            val clanStrip = Bitmap.createBitmap(crop, 0, half, crop.width, (crop.height - half).coerceAtLeast(1))
-            crop.recycle()
-            val nickR = ocr.read(nickStrip); val clanR = ocr.read(clanStrip)
-            nickStrip.recycle(); clanStrip.recycle()
-
-            val noClan = noBadge || TextUtil.isNoClan(clanR.raw)
+            val noClan = noBadge || TextUtil.isNoClan(clanRaw)
             // «Не в клане» никогда не считаем ни ником, ни кланом
-            val nicks = nickR.candidates.filterNot { TextUtil.isNoClan(listOf(it)) }
-            val clans = if (noClan) emptyList() else clanR.candidates.filterNot { TextUtil.isNoClan(listOf(it)) }
+            val nicks = mergeCands(nickLists).filterNot { TextUtil.isNoClan(listOf(it)) }
+            val clans = if (noClan) emptyList() else mergeCands(clanLists).filterNot { TextUtil.isNoClan(listOf(it)) }
+            val tOcr = System.currentTimeMillis() - t0
             val hint = if (ocr.tessReady()) "" else "кириллица/арабский: словари ещё скачиваются"
             if (nicks.isEmpty()) {
                 push(JSONObject().put("status", "error").put("hint", hint)
@@ -353,10 +401,12 @@ class CaptureService : Service() {
                 return
             }
             push(JSONObject().put("status", "searching").put("nick", nicks[0]))
+            val t1 = System.currentTimeMillis()
             val deck = api!!.lookup(nicks, clans) { fetchSearchText(it) }
-            push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck)
+            val times = JSONObject().put("ocr", tOcr).put("find", System.currentTimeMillis() - t1)
+            push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
             else JSONObject().put("status", "notfound").put("nick", nicks[0])
-                .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint))
+                .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint).put("t", times))
         } catch (e: Exception) {
             push(JSONObject().put("status", "error").put("msg", e.message ?: "ошибка"))
         } finally {
@@ -366,6 +416,7 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         exec.shutdownNow()
+        ioPool.shutdownNow()
         try { ocr.close() } catch (_: Throwable) {}
         vd?.release(); reader?.close(); projection?.stop()
         root?.let { try { wm.removeView(it) } catch (_: Exception) {} }

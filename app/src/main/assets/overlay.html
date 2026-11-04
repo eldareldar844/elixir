@@ -19,6 +19,7 @@ body{font:10px system-ui,sans-serif;color:#fff;padding:2px}
 .k i{position:absolute;right:2px;bottom:2px;min-width:15px;height:15px;line-height:15px;text-align:center;font:800 9px Orbitron,monospace;font-style:normal;color:#fff;background:#c026d3;border-radius:50%;box-shadow:0 0 6px #c026d3,inset 0 0 3px #f0abfc}
 .k.evo{border-color:#c0f;box-shadow:0 0 8px #c0f}
 .f{margin-top:3px;display:flex;justify-content:space-between;color:var(--c);font:600 8px Orbitron}
+.tm{margin-top:2px;text-align:right;color:#6b7da3;font:500 8px system-ui,sans-serif}
 .st{text-align:center;padding:20px 0;color:#9bd;animation:p 1.4s infinite}
 @keyframes p{50%{opacity:.4}}
 </style></head><body><div class="w">
@@ -28,15 +29,16 @@ body{font:10px system-ui,sans-serif;color:#fff;padding:2px}
 <script>
 const v=document.getElementById('v');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function tmr(s){return s.t?'<div class="tm">чтение '+(s.t.ocr/1000).toFixed(1)+' с · поиск '+(s.t.find/1000).toFixed(1)+' с</div>':''}
 function render(s){
  if(s.status==='hint'){v.innerHTML='<div class="st" style="animation:none">'+esc(s.msg)+'</div>';return}
  if(s.status==='searching'){v.innerHTML='<div class="st">поиск: '+esc(s.nick)+'…</div>';return}
- if(s.status==='notfound'){v.innerHTML='<div class="st">не найден:<br>'+esc(s.nick)+(s.noClan?' · без клана':(s.clan?' / '+esc(s.clan):''))+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+'</div>';return}
+ if(s.status==='notfound'){v.innerHTML='<div class="st">не найден:<br>'+esc(s.nick)+(s.noClan?' · без клана':(s.clan?' / '+esc(s.clan):''))+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+tmr(s)+'</div>';return}
  if(s.status==='error'){v.innerHTML='<div class="st">ошибка: '+esc(s.msg)+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+'</div>';return}
  if(s.status!=='ok'||!s.deck)return;
  const d=s.deck;
  v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+'</div><div class="g">'+
  d.cards.map(c=>'<div class="k'+(c.evo?' evo':'')+'"><img src="'+esc(c.icon)+'" alt="">'+(c.cost?'<i>'+esc(c.cost)+'</i>':'')+'</div>').join('')+
- '</div><div class="f"><span>AVG ⚡ '+esc(d.avg)+'</span><span>'+esc((d.towers||[]).join(' / '))+'</span></div>';
+ '</div><div class="f"><span>AVG ⚡ '+esc(d.avg)+'</span><span>'+esc((d.towers||[]).join(' / '))+'</span></div>'+tmr(s);
 }
 </script></body></html>

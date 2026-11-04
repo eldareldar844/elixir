@@ -39,27 +39,41 @@ class ApiClient(private val token: String) {
         return listOf(q, q.split(" ").maxByOrNull { it.length } ?: q).filter { it.length >= 3 }.distinct()
     }
 
-    // Ищем клан по названию и в его составе игрока, больше всего похожего на любой из вариантов ника
+    // Ищем клан по названию и в его составе игрока, больше всего похожего на любой из вариантов ника.
+    // Если ник прочитан плохо, но в клане с почти точным названием один участник заметно ближе остальных, берём его.
     private fun findTag(nicks: List<String>, clan: String): String? {
         var best = 0.0; var tag: String? = null
+        val soft = ArrayList<Pair<Double, String>>()
         val seen = HashSet<String>()
         val clanThr = TextUtil.threshold(clan, 0.6)
         for (q in clanQueries(clan)) {
             val clans = JSONObject(getOrNull("/clans?name=${enc(q)}&limit=10") ?: continue).getJSONArray("items")
             for (i in 0 until clans.length()) {
                 val c = clans.getJSONObject(i)
-                if (TextUtil.sim(c.getString("name"), clan) < clanThr || !seen.add(c.getString("tag"))) continue
+                val cs = TextUtil.sim(c.getString("name"), clan)
+                if (cs < clanThr || !seen.add(c.getString("tag"))) continue
+                val strong = cs >= 0.85
                 val ms = JSONObject(getOrNull("/clans/${enc(c.getString("tag"))}/members") ?: continue).getJSONArray("items")
                 for (j in 0 until ms.length()) {
                     val m = ms.getJSONObject(j)
+                    var top = 0.0
                     for (n in nicks) {
                         val s = TextUtil.sim(m.getString("name"), n)
+                        if (s > top) top = s
                         if (s >= TextUtil.threshold(n, 0.7) && s > best) { best = s; tag = m.getString("tag") }
                     }
+                    if (strong) soft.add(top to m.getString("tag"))
                 }
             }
         }
-        return tag
+        if (tag != null) return tag
+        if (nicks.any { TextUtil.core(it).length >= 4 }) {
+            val sorted = soft.sortedByDescending { it.first }
+            if (sorted.isNotEmpty() && sorted[0].first >= 0.45 && (sorted.size == 1 || sorted[0].first - sorted[1].first >= 0.15)) {
+                return sorted[0].second
+            }
+        }
+        return null
     }
 
     // Игрок без клана: официальный API не ищет по нику, поэтому ищем среди топов Path of Legends
@@ -163,7 +177,7 @@ class ApiClient(private val token: String) {
         for (c in clans) { tag = findTag(nicks, c); if (tag != null) break }
         if (tag == null) {
             val clan = clans.firstOrNull() ?: ""
-            for (n in nicks) {
+            for (n in nicks.take(2)) {
                 val q = TextUtil.searchQuery(n) ?: continue
                 val t = web(q)
                 tag = if (t != null) pickFromSearch(t, nicks, clan) else findTagByNick(n)

@@ -97,6 +97,25 @@ object TextUtil {
     private fun isLatinLike(s: String): Boolean =
         cps(s).none { Character.isLetter(it) && Character.UnicodeScript.of(it) != Character.UnicodeScript.LATIN }
 
+    /** Чистая латиница (с диакритикой), цифры, пробелы и знаки: ни одной буквы другого алфавита, минимум 2 буквы. */
+    fun isCleanLatin(s: String): Boolean {
+        val c = cps(s)
+        if (c.count { Character.isLetter(it) } < 2) return false
+        return c.all { !Character.isLetter(it) || Character.UnicodeScript.of(it) == Character.UnicodeScript.LATIN }
+    }
+
+    /** Два разных нелатинских алфавита в одной строке (хангыль+иероглифы и т.п.) = мусор распознавателя. Китайские иероглифы вместе с кана нормальны. */
+    fun mixedScripts(s: String): Boolean {
+        val fam = HashSet<String>()
+        for (cp in cps(s)) {
+            if (!Character.isLetter(cp)) continue
+            val sc = Character.UnicodeScript.of(cp)
+            if (sc == Character.UnicodeScript.LATIN) continue
+            fam.add(if (sc == Character.UnicodeScript.HIRAGANA || sc == Character.UnicodeScript.KATAKANA || sc == Character.UnicodeScript.HAN) "ja" else sc.name)
+        }
+        return fam.size >= 2
+    }
+
     /** Для не-латиницы OCR менее точен, порог сходства мягче. */
     fun threshold(nick: String, base: Double): Double = if (isLatinLike(nick)) base else base - 0.15
 
