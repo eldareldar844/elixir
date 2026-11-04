@@ -27,6 +27,11 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.LinearLayout
+import android.graphics.Color
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -43,6 +48,7 @@ class CaptureService : Service() {
     private var root: View? = null
     private var web: WebView? = null
     private var searchWeb: WebView? = null
+    private var calib: View? = null
     @Volatile private var searchLoaded: String? = null
     private var projection: MediaProjection? = null
     private var vd: VirtualDisplay? = null
@@ -60,7 +66,7 @@ class CaptureService : Service() {
         if (i == null) { stopSelf(); return START_NOT_STICKY }
         try {
         startFg()
-        if (!License.isActivated(this)) { stopSelf(); return START_NOT_STICKY }
+        if (!Access.isAllowed(this)) { stopSelf(); return START_NOT_STICKY }
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         api = ApiClient(prefs.getString("token", "") ?: "")
         prefs.getString("region", null)?.split(",")?.mapNotNull { it.trim().toFloatOrNull() }
@@ -70,6 +76,10 @@ class CaptureService : Service() {
         if (data == null) { stopSelf(); return START_NOT_STICKY }
         showOverlay()
         startCapture(i.getIntExtra("code", 0), data)
+        if (!prefs.getBoolean("calibrated", false)) {
+            main.postDelayed({ push(JSONObject().put("status", "hint")
+                .put("msg", "Первый запуск: открой бой и нажми значок рамки, чтобы выделить ник и клан соперника")) }, 1500)
+        }
         Thread { try { ocr.ensureTessData() } catch (_: Throwable) {} }.start() // словари кириллицы/арабского, один раз
         } catch (e: Throwable) {
             try { java.io.File(filesDir, "crash.txt").writeText(android.util.Log.getStackTraceString(e)) } catch (_: Throwable) {}
@@ -101,7 +111,7 @@ class CaptureService : Service() {
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
-            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } } }, "Android")
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() } }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             val html = assets.open("overlay.html").bufferedReader().readText()
             loadDataWithBaseURL("https://eurus.local/", html, "text/html", "utf-8", null)
@@ -191,8 +201,11 @@ class CaptureService : Service() {
     // Пустой серый значок клана (у игрока без клана) vs цветной значок. Не зависит от языка игры.
     // Пороги проверены на скриншотах 1080x2400: пустой ~0.1 цветных пикселей, настоящий ~0.58.
     private fun badgeEmpty(bmp: Bitmap, sw: Int, sh: Int): Boolean {
-        val x0 = (0.005f * sw).toInt(); val x1 = (0.085f * sw).toInt()
-        val y0 = (0.045f * sh).toInt(); val y1 = (0.085f * sh).toInt()
+        // значок клана стоит слева от выбранной пользователем области
+        val bx1 = region[0] - 0.005f
+        if (bx1 < 0.02f) return false
+        val x0 = (maxOf(region[0] - 0.085f, 0f) * sw).toInt(); val x1 = (bx1 * sw).toInt()
+        val y0 = (region[1] * sh).toInt(); val y1 = ((region[1] + 0.04f) * sh).toInt().coerceAtMost(sh)
         var n = 0; var colorful = 0; var bright = 0
         for (yy in y0 until y1 step 2) for (xx in x0 until x1 step 2) {
             val c = bmp.getPixel(xx, yy)
@@ -205,12 +218,106 @@ class CaptureService : Service() {
         return n > 0 && colorful * 100 < 25 * n && bright * 100 < 10 * n
     }
 
+    // ---------- выбор области ника и клана ----------
+    private fun grabFrame(): Bitmap? {
+        var img: Image? = null
+        for (k in 0 until 10) {
+            img = reader?.acquireLatestImage()
+            if (img != null) break
+            Thread.sleep(150)
+        }
+        if (img == null) return null
+        val sw = img.width; val sh = img.height
+        val full = try { toBitmap(img) } finally { img.close() }
+        val out = Bitmap.createBitmap(full, 0, 0, sw, sh)
+        if (out !== full) full.recycle()
+        return out
+    }
+
+    // Прячет окно, делает снимок экрана и показывает его на весь экран с рамкой, которую двигает пользователь
+    private fun startCalibration() {
+        main.post {
+            if (calib != null) return@post
+            root?.visibility = View.INVISIBLE
+            exec.schedule(Runnable {
+                val bmp = try { grabFrame() } catch (e: Throwable) { null }
+                main.post {
+                    if (bmp == null) {
+                        root?.visibility = View.VISIBLE
+                        push(JSONObject().put("status", "error").put("msg", "нет кадра экрана, попробуй ещё раз"))
+                    } else showCalib(bmp)
+                }
+            }, 400, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun showCalib(bmp: Bitmap) {
+        val dm = DisplayMetrics()
+        wm.defaultDisplay.getRealMetrics(dm)
+        val dd = dm.density
+        fun dp(x: Int) = (x * dd).toInt()
+        val frame = FrameLayout(this)
+        frame.addView(ImageView(this).apply { setImageBitmap(bmp); scaleType = ImageView.ScaleType.FIT_XY },
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val cv = CalibView(this, region)
+        frame.addView(cv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        val hint = TextView(this).apply {
+            text = "Растяни рамку так, чтобы внутри остались только ник и клан соперника.\nСдвинуть: тяни за середину. Изменить размер: тяни за углы и стороны."
+            setTextColor(Color.WHITE); textSize = 13f
+            setPadding(dp(16), dp(12), dp(16), dp(12)); setBackgroundColor(0xDD050A1F.toInt())
+        }
+        frame.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            .apply { gravity = Gravity.CENTER_VERTICAL })
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        val cancel = Button(this).apply { text = "ОТМЕНА" }
+        val save = Button(this).apply { text = "СОХРАНИТЬ" }
+        bar.addView(cancel); bar.addView(save)
+        frame.addView(bar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            .apply { gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; bottomMargin = dp(120) })
+        val lp = WindowManager.LayoutParams(
+            dm.widthPixels, dm.heightPixels, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.OPAQUE
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            if (Build.VERSION.SDK_INT >= 28) layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        fun close() {
+            try { wm.removeView(frame) } catch (_: Exception) {}
+            calib = null
+            root?.visibility = View.VISIBLE
+        }
+        save.setOnClickListener {
+            val r = cv.fractions()
+            region = r
+            getSharedPreferences("eurus", MODE_PRIVATE).edit()
+                .putString("region", r.joinToString(",") { "%.4f".format(java.util.Locale.US, it) })
+                .putBoolean("calibrated", true).apply()
+            close()
+            push(JSONObject().put("status", "hint").put("msg", "Область сохранена. Когда виден ник соперника, нажми ПОИСК"))
+        }
+        cancel.setOnClickListener { close() }
+        calib = frame
+        wm.addView(frame, lp)
+    }
+
     private val busy = java.util.concurrent.atomic.AtomicBoolean(false)
 
     // Один поиск по нажатию кнопки: скриншот -> OCR -> поиск игрока -> колода
     private fun scanOnce() {
         if (!busy.compareAndSet(false, true)) return
         try {
+            if (!Access.isAllowed(this)) {
+                push(JSONObject().put("status", "error").put("msg", "Открой приложение и подтверди подписку на @eurusdeck"))
+                return
+            }
+            if (!getSharedPreferences("eurus", MODE_PRIVATE).getBoolean("calibrated", false)) {
+                push(JSONObject().put("status", "hint").put("msg", "Сначала выдели область: нажми значок рамки и обведи ник и клан соперника"))
+                startCalibration()
+                return
+            }
             push(JSONObject().put("status", "searching").put("nick", "…"))
             var img: Image? = null
             for (k in 0 until 8) {
@@ -262,6 +369,7 @@ class CaptureService : Service() {
         try { ocr.close() } catch (_: Throwable) {}
         vd?.release(); reader?.close(); projection?.stop()
         root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        calib?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         super.onDestroy()
     }
 }

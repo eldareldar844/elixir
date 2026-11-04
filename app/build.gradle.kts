@@ -9,15 +9,17 @@ android {
         applicationId = "app.eurus.cr"
         minSdk = 26
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.4"
+        // номер версии = номер сборки в GitHub Actions (его же указывают в боте: /release НОМЕР)
+        val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        versionCode = run
+        versionName = "1.$run"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    // Постоянная подпись: обновления ставятся поверх, а ID телефона для активации не меняется между сборками
+    // Постоянная подпись: новые версии ставятся поверх старых
     signingConfigs {
         create("eurus") {
             storeFile = rootProject.file("eurus.keystore")

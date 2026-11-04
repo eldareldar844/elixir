@@ -99,7 +99,7 @@ class ApiClient(private val token: String) {
             val cost = c.optInt("elixirCost", 0)
             if (cost > 0) { sum += cost; n++ }
             cards.put(JSONObject().put("name", c.getString("name")).put("level", c.optInt("level"))
-                .put("evo", evo).put("icon", icon))
+                .put("evo", evo).put("cost", cost).put("icon", icon))
         }
         val towers = JSONArray()
         me.optJSONArray("supportCards")?.let { for (i in 0 until it.length()) towers.put(it.getJSONObject(i).getString("name")) }
