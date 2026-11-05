@@ -51,6 +51,7 @@ class CaptureService : Service() {
     private var searchWeb: WebView? = null
     private var calib: View? = null
     @Volatile private var searchLoaded: String? = null
+    private val extraBox = LinkedBlockingQueue<String>()
     private var projection: MediaProjection? = null
     private var vd: VirtualDisplay? = null
     private var reader: ImageReader? = null
@@ -112,7 +113,7 @@ class CaptureService : Service() {
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
-            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() } }, "Android")
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } } }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             val html = assets.open("overlay.html").bufferedReader().readText()
             loadDataWithBaseURL("https://eurus.local/", html, "text/html", "utf-8", null)
@@ -121,6 +122,7 @@ class CaptureService : Service() {
         val sw = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun done(j: String) { extraBox.offer(j) } }, "EB")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) { searchLoaded = url }
@@ -192,6 +194,83 @@ class CaptureService : Service() {
                 && !low.contains("verify you are human")) return txt
         }
         return null
+    }
+
+    private var siteRun = 0
+
+    // Сайт royaleapi.com через скрытое окно. Первый запрос загружается страницей (так проходит защита сайта),
+    // остальные запросы выполняются из этой же страницы одновременно (assets/site.js).
+    // confident(игроки): как только в любом ответе есть уверенное совпадение, остальные ответы не ждём.
+    private fun siteSearch(queries: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
+        if (queries.isEmpty()) return null
+        val firstText = fetchSearchText(queries[0]) ?: return null
+        val firstPlayers = ApiClient.parseSearchText(firstText)
+        if (firstPlayers.isNotEmpty() && confident(firstPlayers))
+            return ApiClient.SiteOut(firstPlayers, "сайт: быстрый ответ, ${firstPlayers.size} игр.")
+        val players = LinkedHashMap<String, ApiClient.SitePlayer>()
+        extraBox.clear()
+        val rid = ++siteRun
+        val js = assets.open("site.js").bufferedReader().readText() + "(" + JSONArray(queries).toString() + "," + rid + ");"
+        main.post { searchWeb?.evaluateJavascript(js, null) }
+        fun addList(list: JSONArray) {
+            for (k in 0 until list.length()) {
+                val o = list.getJSONObject(k)
+                val tag = "#" + o.getString("t")
+                if (!players.containsKey(tag)) {
+                    players[tag] = ApiClient.SitePlayer(o.optString("n"), tag, o.optString("c"), o.optBoolean("b"))
+                }
+            }
+        }
+        val end = System.currentTimeMillis() + 9_000
+        var answered = 0; var early = false; var finished = false
+        while (!finished && !early) {
+            val left = end - System.currentTimeMillis()
+            if (left <= 0) break
+            val j = extraBox.poll(left, TimeUnit.MILLISECONDS) ?: break
+            try {
+                val o = JSONObject(j)
+                if (o.optInt("rid", -1) != rid) continue // запоздавший ответ прошлого поиска
+                if (o.optBoolean("done")) {
+                    val arr = o.optJSONArray("all")
+                    if (arr != null) {
+                        var n = 0
+                        for (qi in 0 until arr.length()) { val l = arr.optJSONArray(qi) ?: continue; n++; addList(l) }
+                        answered = n
+                    }
+                    finished = true
+                } else {
+                    val l = o.optJSONArray("r") ?: continue
+                    answered++; addList(l)
+                    if (players.isNotEmpty() && confident(players.values.toList())) early = true
+                }
+            } catch (_: Exception) {}
+        }
+        val note: String
+        if (players.isEmpty()) {
+            // разбор по разметке ничего не дал: берём текст первой страницы
+            for (p in firstPlayers) players[p.tag] = p
+            note = "сайт (текст): ${players.size}" + if (answered == 0) ", запросы не ответили" else ""
+        } else {
+            note = "сайт: ${players.size} игр., ответов $answered из ${queries.size}" + if (early) " (не ждали остальные)" else ""
+        }
+        return ApiClient.SiteOut(players.values.toList(), note)
+    }
+
+    // Пользователь выбрал игрока из списка вариантов
+    private fun pickDeck(tag: String) {
+        if (!busy.compareAndSet(false, true)) return
+        try {
+            push(JSONObject().put("status", "searching").put("nick", "…"))
+            val t1 = System.currentTimeMillis()
+            val deck = api!!.deck(tag)
+            val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
+            push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
+            else JSONObject().put("status", "error").put("msg", "у игрока нет боёв в истории"))
+        } catch (e: Exception) {
+            push(JSONObject().put("status", "error").put("msg", e.message ?: "ошибка"))
+        } finally {
+            busy.set(false)
+        }
     }
 
     private fun push(o: JSONObject) {
@@ -346,7 +425,7 @@ class CaptureService : Service() {
         return first.keys.sortedByDescending { count[it] ?: 0 }.map { first[it].orEmpty() }.take(4)
     }
 
-    // Один поиск по нажатию кнопки: кадр -> чтение ника и клана -> поиск игрока -> колода
+    // Один поиск по нажатию кнопки: кадр -> чтение ника и клана -> поиск игрока -> колода или список вариантов
     private fun scanOnce() {
         if (!busy.compareAndSet(false, true)) return
         try {
@@ -366,6 +445,7 @@ class CaptureService : Service() {
             val clanRaw = ArrayList<String>()
             var noBadge = false
             var gotFrame = false
+            var fastNick = false
             // До трёх кадров: следующий берём, только если ник прочитан неуверенно
             for (attempt in 0 until 3) {
                 val fr = grabStrips()
@@ -379,20 +459,24 @@ class CaptureService : Service() {
                 gotFrame = true
                 if (attempt == 0) noBadge = fr.noBadge
                 val retry = attempt > 0
-                val needClan = !noBadge && (attempt == 0 || clanLists.all { it.isEmpty() })
-                val clanF = if (needClan) ioPool.submit(java.util.concurrent.Callable { ocr.read(fr.clan, retry) }) else null
-                val nickR = ocr.read(fr.nick, retry)
+                // Строку клана читаем всегда: по тексту надёжнее отличить «Не в клане» от настоящего клана, чем по значку
+                val needClan = attempt == 0 || (clanLists.all { it.isEmpty() } && !TextUtil.isNoClan(clanRaw))
+                val clanF = if (needClan) ioPool.submit(java.util.concurrent.Callable { ocr.read(fr.clan, retry, false) }) else null
+                val nickR = ocr.read(fr.nick, retry, true)
                 val clanR = try { clanF?.get(20, TimeUnit.SECONDS) } catch (_: Exception) { null }
                 fr.nick.recycle(); fr.clan.recycle()
                 nickLists.add(nickR.candidates)
+                if (nickR.fast) fastNick = true
                 if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw) }
                 if (nickR.sure) break
                 Thread.sleep(200)
             }
-            val noClan = noBadge || TextUtil.isNoClan(clanRaw)
+            // Клан есть, если прочитан осмысленный текст (и это не «Не в клане»). Значок решает, только когда текст не читается.
+            val clanTexts = mergeCands(clanLists).filterNot { TextUtil.isNoClan(listOf(it)) }
+            val noClan = TextUtil.isNoClan(clanRaw) || (clanTexts.isEmpty() && noBadge)
             // «Не в клане» никогда не считаем ни ником, ни кланом
-            val nicks = mergeCands(nickLists).filterNot { TextUtil.isNoClan(listOf(it)) }
-            val clans = if (noClan) emptyList() else mergeCands(clanLists).filterNot { TextUtil.isNoClan(listOf(it)) }
+            var nicks = mergeCands(nickLists).filterNot { TextUtil.isNoClan(listOf(it)) }
+            val clans = if (noClan) emptyList() else clanTexts
             val tOcr = System.currentTimeMillis() - t0
             val hint = if (ocr.tessReady()) "" else "кириллица/арабский: словари ещё скачиваются"
             if (nicks.isEmpty()) {
@@ -402,11 +486,35 @@ class CaptureService : Service() {
             }
             push(JSONObject().put("status", "searching").put("nick", nicks[0]))
             val t1 = System.currentTimeMillis()
-            val deck = api!!.lookup(nicks, clans) { fetchSearchText(it) }
+            var out = api!!.lookup(nicks, clans, noClan) { q, ok -> siteSearch(q, ok) }
+            // Быстрое чтение (только латиница) не нашло игрока: один раз перечитываем ник всеми распознавателями
+            if (out.deck == null && fastNick) {
+                push(JSONObject().put("status", "searching").put("nick", nicks[0]))
+                val fr2 = grabStrips()
+                if (fr2 != null) {
+                    val r2 = try { ocr.read(fr2.nick, true, true, true) } finally { fr2.nick.recycle(); fr2.clan.recycle() }
+                    val have = nicks.map { TextUtil.skeleton(it) }.toSet()
+                    val more = r2.candidates.filter { TextUtil.skeleton(it) !in have }
+                    if (more.isNotEmpty()) {
+                        val all = (more + nicks).take(4)
+                        val out2 = api!!.lookup(all, clans, noClan) { q, ok -> siteSearch(q, ok) }
+                        if (out2.deck != null || out2.choices.isNotEmpty()) { out = out2; nicks = all }
+                    }
+                }
+            }
             val times = JSONObject().put("ocr", tOcr).put("find", System.currentTimeMillis() - t1)
-            push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
-            else JSONObject().put("status", "notfound").put("nick", nicks[0])
-                .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint).put("t", times))
+            when {
+                out.deck != null -> push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times))
+                out.choices.isNotEmpty() -> {
+                    val arr = JSONArray()
+                    for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag))
+                    push(JSONObject().put("status", "choose").put("nick", nicks[0]).put("choices", arr)
+                        .put("diag", out.diag).put("t", times))
+                }
+                else -> push(JSONObject().put("status", "notfound").put("nick", nicks[0])
+                    .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint)
+                    .put("diag", out.diag).put("t", times))
+            }
         } catch (e: Exception) {
             push(JSONObject().put("status", "error").put("msg", e.message ?: "ошибка"))
         } finally {

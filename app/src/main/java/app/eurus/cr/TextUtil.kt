@@ -116,6 +116,47 @@ object TextUtil {
         return fam.size >= 2
     }
 
+    /** Похоже на настоящий ник, а не на мусор распознавателя (например «sy, | - |»). */
+    fun plausible(s: String): Boolean {
+        val alnum = core(s).length
+        val total = s.count { !it.isWhitespace() }
+        return alnum >= 3 && alnum * 100 >= total * 35
+    }
+
+    // Символы, которые OCR путает; в запросах к сайту подставляем наиболее вероятную замену
+    private val FLIP: Map<Char, Char> = mapOf(
+        '1' to 'l', 'l' to '1', 'I' to 'l', '0' to 'o', 'O' to 'o', 'o' to '0', '5' to 's', 'S' to '5', '8' to 'b', 'B' to '8'
+    )
+    private val RISKY_SPLIT = Regex("[1lI|i0Oo5S8B\\s]+")
+
+    /**
+     * Запросы для поиска на сайте. Сайт ищет по части ника, поэтому одна неверная буква ломает запрос целиком.
+     * Даём целый ник, варианты с заменой похожих символов и «безопасные» куски без подозрительных символов.
+     */
+    fun queryVariants(nicks: List<String>, max: Int = 6): List<String> {
+        val out = LinkedHashSet<String>()
+        fun add(q: String?) {
+            val t = q?.trim().orEmpty()
+            if (t.isNotEmpty() && core(t).length >= 3) out.add(t)
+        }
+        for ((idx, n) in nicks.take(2).withIndex()) {
+            val q = searchQuery(n) ?: continue
+            add(q)
+            if (idx > 0) continue
+            var flips = 0
+            for (i in q.indices) {
+                val alt = FLIP[q[i]] ?: continue
+                add(q.substring(0, i) + alt + q.substring(i + 1))
+                flips++
+                if (flips >= 3) break
+            }
+            q.split(RISKY_SPLIT).filter { it.length >= 4 }.maxByOrNull { it.length }?.let { add(it) }
+            q.split(' ').filter { it.length >= 4 }.maxByOrNull { it.length }?.let { add(it) }
+            if (q.length >= 8) add(q.dropLast(2))
+        }
+        return out.take(max)
+    }
+
     /** Для не-латиницы OCR менее точен, порог сходства мягче. */
     fun threshold(nick: String, base: Double): Double = if (isLatinLike(nick)) base else base - 0.15
 

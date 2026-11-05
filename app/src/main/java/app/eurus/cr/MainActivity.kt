@@ -179,7 +179,7 @@ class MainActivity : Activity() {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
             addTextChangedListener(object : TextWatcher {
-                override fun afterTextChanged(s: Editable?) { prefs.edit().putString("token", s.toString().trim()).apply() }
+                override fun afterTextChanged(s: Editable?) { prefs.edit().putString("token", s.toString().filter { !it.isWhitespace() }).apply() }
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             })
@@ -289,7 +289,7 @@ class MainActivity : Activity() {
 
     // ---------- запуск ----------
     private fun start() {
-        prefs.edit().putString("token", token.text.toString().trim()).apply()
+        prefs.edit().putString("token", token.text.toString().filter { !it.isWhitespace() }).apply()
         if (Access.updateRequired(this)) {
             toast("Вышла новая версия, скачай её в канале")
             openUrl(Config.CHANNEL_URL)

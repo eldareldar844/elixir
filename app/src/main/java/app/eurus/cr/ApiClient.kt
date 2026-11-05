@@ -5,78 +5,149 @@ import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class ApiClient(private val token: String) {
+    /** Вариант на выбор, если уверенного совпадения нет. */
+    class Choice(val name: String, val clan: String, val tag: String, val score: Double)
+    /** deck != null: игрок найден. Иначе choices (до 4 вариантов) и diag (что происходило при поиске). */
+    class Outcome(val deck: JSONObject?, val choices: List<Choice>, val diag: String)
+    class SitePlayer(val name: String, val tag: String, val clanName: String, val banned: Boolean)
+    class SiteOut(val players: List<SitePlayer>, val note: String)
+
+    private class Mem(val name: String, val tag: String, val clanName: String, val strong: Boolean)
+    private class ClanHit(val tag: String?, val choices: List<Choice>, val clans: Int, val members: Int)
+    private class Ranked(val total: Double, val sim: Double, val p: SitePlayer)
+
     private val base = "https://proxy.royaleapi.dev/v1"
-    private val http = OkHttpClient.Builder().callTimeout(6, TimeUnit.SECONDS).build()
-    private val cache = HashMap<String, Pair<Long, String>>()
+    private val http = OkHttpClient.Builder().callTimeout(8, TimeUnit.SECONDS).build()
+    private val pool = Executors.newFixedThreadPool(6)
+    private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
+    // Один повтор при обрыве связи или таймауте; ошибки самого API (403, 404...) не повторяем
     private fun get(path: String): String {
         cache[path]?.let { if (System.currentTimeMillis() - it.first < 300_000) return it.second }
-        val req = Request.Builder().url(base + path)
-            .header("Authorization", "Bearer ${token.trim()}")
-            .header("User-Agent", "eurus-cr/0.1").header("Accept", "application/json").build()
-        http.newCall(req).execute().use { r ->
-            val body = r.body!!.string()
-            if (!r.isSuccessful) {
-                val why = try { JSONObject(body).optString("reason") + " " + JSONObject(body).optString("message") } catch (_: Exception) { "" }
-                throw RuntimeException("API ${r.code} ${why.trim()} $path".take(120))
+        var last: java.io.IOException? = null
+        for (attempt in 0 until 2) {
+            try {
+                val req = Request.Builder().url(base + path)
+                    .header("Authorization", "Bearer ${token.filter { !it.isWhitespace() }}")
+                    .header("User-Agent", "eurus-cr/0.1").header("Accept", "application/json").build()
+                http.newCall(req).execute().use { r ->
+                    val body = r.body!!.string()
+                    if (!r.isSuccessful) {
+                        val why = try { JSONObject(body).optString("reason") + " " + JSONObject(body).optString("message") } catch (_: Exception) { "" }
+                        throw RuntimeException("API ${r.code} ${why.trim()} $path".take(120))
+                    }
+                    cache[path] = System.currentTimeMillis() to body
+                    return body
+                }
+            } catch (e: java.io.IOException) {
+                last = e
             }
-            cache[path] = System.currentTimeMillis() to body
-            return body
         }
+        throw RuntimeException("нет связи с сервером API (${last?.message ?: "обрыв"})")
     }
 
-    // 404 не считаем фатальной ошибкой: просто «ничего не найдено»
+    // 404 и 400 не считаем фатальной ошибкой: просто «ничего не найдено»
     private fun getOrNull(path: String): String? =
-        try { get(path) } catch (e: RuntimeException) { if (e.message?.contains("API 404") == true || e.message?.contains("API 400") == true) null else throw e }
+        try { get(path) } catch (e: RuntimeException) {
+            if (e.message?.contains("API 404") == true || e.message?.contains("API 400") == true) null else throw e
+        }
 
     private fun clanQueries(clan: String): List<String> {
         val q = TextUtil.searchQuery(clan) ?: return emptyList()
         return listOf(q, q.split(" ").maxByOrNull { it.length } ?: q).filter { it.length >= 3 }.distinct()
     }
 
-    // Ищем клан по названию и в его составе игрока, больше всего похожего на любой из вариантов ника.
-    // Если ник прочитан плохо, но в клане с почти точным названием один участник заметно ближе остальных, берём его.
-    private fun findTag(nicks: List<String>, clan: String): String? {
-        var best = 0.0; var tag: String? = null
-        val soft = ArrayList<Pair<Double, String>>()
+    // Все кланы с похожим названием (до 3 страниц по 100), лучшие по сходству и размеру, не больше 40
+    private fun clanCandidates(clan: String): List<JSONObject> {
+        val thr = TextUtil.threshold(clan, 0.6)
+        val found = ArrayList<Pair<Double, JSONObject>>()
         val seen = HashSet<String>()
-        val clanThr = TextUtil.threshold(clan, 0.6)
         for (q in clanQueries(clan)) {
-            val clans = JSONObject(getOrNull("/clans?name=${enc(q)}&limit=10") ?: continue).getJSONArray("items")
-            for (i in 0 until clans.length()) {
-                val c = clans.getJSONObject(i)
-                val cs = TextUtil.sim(c.getString("name"), clan)
-                if (cs < clanThr || !seen.add(c.getString("tag"))) continue
-                val strong = cs >= 0.85
-                val ms = JSONObject(getOrNull("/clans/${enc(c.getString("tag"))}/members") ?: continue).getJSONArray("items")
-                for (j in 0 until ms.length()) {
-                    val m = ms.getJSONObject(j)
-                    var top = 0.0
-                    for (n in nicks) {
-                        val s = TextUtil.sim(m.getString("name"), n)
-                        if (s > top) top = s
-                        if (s >= TextUtil.threshold(n, 0.7) && s > best) { best = s; tag = m.getString("tag") }
-                    }
-                    if (strong) soft.add(top to m.getString("tag"))
+            var after: String? = null
+            for (page in 0 until 3) {
+                val path = "/clans?name=${enc(q)}&limit=100" + (if (after != null) "&after=${enc(after)}" else "")
+                val body = getOrNull(path) ?: (if (page == 0) getOrNull("/clans?name=${enc(q)}&limit=10") else null) ?: break
+                val obj = JSONObject(body)
+                val items = obj.getJSONArray("items")
+                for (i in 0 until items.length()) {
+                    val c = items.getJSONObject(i)
+                    val cs = TextUtil.sim(c.getString("name"), clan)
+                    if (cs >= thr && seen.add(c.getString("tag"))) found.add(cs to c)
                 }
+                val cursor = obj.optJSONObject("paging")?.optJSONObject("cursors")?.optString("after", "") ?: ""
+                after = if (cursor.isEmpty()) null else cursor
+                if (items.length() < 100 || after == null) break
             }
         }
-        if (tag != null) return tag
-        if (nicks.any { TextUtil.core(it).length >= 4 }) {
-            val sorted = soft.sortedByDescending { it.first }
-            if (sorted.isNotEmpty() && sorted[0].first >= 0.45 && (sorted.size == 1 || sorted[0].first - sorted[1].first >= 0.15)) {
-                return sorted[0].second
-            }
-        }
-        return null
+        return found
+            .sortedWith(compareByDescending<Pair<Double, JSONObject>> { it.first }.thenByDescending { it.second.optInt("members") })
+            .map { it.second }.take(40)
     }
 
-    // Игрок без клана: официальный API не ищет по нику, поэтому ищем среди топов Path of Legends
+    // Участники найденных кланов проверяются параллельно; как только есть уверенное совпадение, остальных не ждём
+    private fun findByClan(nicks: List<String>, clan: String): ClanHit {
+        val clans = clanCandidates(clan)
+        if (clans.isEmpty()) return ClanHit(null, emptyList(), 0, 0)
+        val cs = ExecutorCompletionService<List<Mem>>(pool)
+        val futs = ArrayList<java.util.concurrent.Future<List<Mem>>>()
+        for (c in clans) {
+            val ctag = c.getString("tag"); val cname = c.getString("name")
+            val strong = TextUtil.sim(cname, clan) >= 0.85
+            futs.add(cs.submit(Callable<List<Mem>> {
+                val body = getOrNull("/clans/${enc(ctag)}/members")
+                val out = ArrayList<Mem>()
+                if (body != null) {
+                    val ms = JSONObject(body).getJSONArray("items")
+                    for (j in 0 until ms.length()) {
+                        val m = ms.getJSONObject(j)
+                        out.add(Mem(m.getString("name"), m.getString("tag"), cname, strong))
+                    }
+                }
+                out
+            }))
+        }
+        var best = 0.0; var bestTag: String? = null
+        val scored = ArrayList<Pair<Double, Mem>>()
+        var members = 0
+        var err: Exception? = null
+        for (k in clans.indices) {
+            val list = try { cs.take().get() } catch (e: Exception) { err = e; continue }
+            for (m in list) {
+                members++
+                var top = 0.0
+                for (n in nicks) {
+                    val s = TextUtil.sim(m.name, n)
+                    if (s > top) top = s
+                    if (s >= TextUtil.threshold(n, 0.7) && s > best) { best = s; bestTag = m.tag }
+                }
+                if (top >= 0.45) scored.add(top to m)
+            }
+            if (best >= 0.92) break
+        }
+        for (f in futs) f.cancel(true) // уверенное совпадение найдено: оставшиеся кланы не проверяем
+        val e0 = err
+        if (bestTag == null && members == 0 && e0 != null) throw RuntimeException(e0.cause?.message ?: e0.message ?: "ошибка API")
+        if (bestTag != null) return ClanHit(bestTag, emptyList(), clans.size, members)
+        val sorted = scored.sortedByDescending { it.first }
+        // ник прочитан плохо, но в клане с почти точным названием один участник заметно ближе остальных
+        if (nicks.any { TextUtil.core(it).length >= 4 } && sorted.isNotEmpty() && sorted[0].second.strong &&
+            sorted[0].first >= 0.45 && (sorted.size == 1 || sorted[0].first - sorted[1].first >= 0.15)) {
+            return ClanHit(sorted[0].second.tag, emptyList(), clans.size, members)
+        }
+        val ch = sorted.take(6).map { Choice(it.second.name, it.second.clanName, it.second.tag, it.first) }
+        return ClanHit(null, ch, clans.size, members)
+    }
+
+    // Запасной вариант, если сайт недоступен: ищем ник среди топа Path of Legends
     private fun findTagByNick(nick: String): String? {
         val paths = listOf(
             "/locations/global/pathoflegend/players?limit=1000",
@@ -123,67 +194,121 @@ class ApiClient(private val token: String) {
             .put("cards", cards).put("towers", towers)
     }
 
-    private class Cand(val name: String, val tag: String, val clanName: String, val banned: Boolean)
+    /** Колода по известному тегу (когда пользователь выбрал игрока из списка). */
+    fun deck(tag: String): JSONObject? = lastDeck(tag)
 
-    private fun parseSearch(text: String): List<Cand> {
-        val tagRe = Regex("^#[0289PYLQGRJCUV]{3,12}$")
-        val clanRe = Regex("^(.+?)\\s+#[0289PYLQGRJCUV]{3,12}$")
-        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        val out = ArrayList<Cand>()
-        for (i in lines.indices) {
-            if (!tagRe.matches(lines[i])) continue
-            if (i >= 2 && tagRe.matches(lines[i - 2]) && !tagRe.matches(lines[i - 1])) continue // тег клана
-            var banned = false
-            var k = i - 1
-            if (k >= 0 && lines[k].equals("Banned", true)) { banned = true; k-- }
-            if (k < 0) continue
-            var name = lines[k]
-            if (name.endsWith(" Banned")) { banned = true; name = name.removeSuffix(" Banned").trim() }
-            val l1 = lines.getOrNull(i + 1)
-            val l2 = lines.getOrNull(i + 2)
-            val clanName = when {
-                l1 == null || tagRe.matches(l1) -> ""
-                clanRe.matches(l1) -> clanRe.find(l1)!!.groupValues[1]
-                l2 != null && tagRe.matches(l2) -> l1
-                else -> ""
+    companion object {
+        /** Разбор текста страницы поиска royaleapi.com: имя, тег, клан, «Banned». Запасной путь, если разбор по разметке не сработал. */
+        fun parseSearchText(text: String): List<SitePlayer> {
+            val tagRe = Regex("^#[0289PYLQGRJCUV]{3,12}$")
+            val clanRe = Regex("^(.+?)\\s+#[0289PYLQGRJCUV]{3,12}$")
+            val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+            val out = ArrayList<SitePlayer>()
+            for (i in lines.indices) {
+                if (!tagRe.matches(lines[i])) continue
+                if (i >= 2 && tagRe.matches(lines[i - 2]) && !tagRe.matches(lines[i - 1])) continue // тег клана
+                var banned = false
+                var k = i - 1
+                if (k >= 0 && lines[k].equals("Banned", true)) { banned = true; k-- }
+                if (k < 0) continue
+                var name = lines[k]
+                if (name.endsWith(" Banned")) { banned = true; name = name.removeSuffix(" Banned").trim() }
+                val l1 = lines.getOrNull(i + 1)
+                val l2 = lines.getOrNull(i + 2)
+                val clanName = when {
+                    l1 == null || tagRe.matches(l1) -> ""
+                    clanRe.matches(l1) -> clanRe.find(l1)!!.groupValues[1]
+                    l2 != null && tagRe.matches(l2) -> l1
+                    else -> ""
+                }
+                out.add(SitePlayer(name, lines[i], clanName, banned))
             }
-            out.add(Cand(name, lines[i], clanName, banned))
+            return out
         }
-        return out
     }
 
-    // Выбор игрока из результатов поиска royaleapi.com: совпадение ника (любой вариант) + бонус за совпадение клана
-    private fun pickFromSearch(text: String, nicks: List<String>, clan: String): String? {
-        var best = 0.0; var tag: String? = null
-        for (x in parseSearch(text)) {
+    // Совпадение ника с учётом клана: бонус за тот же клан (или за «без клана», если клана нет)
+    private fun rankSite(players: List<SitePlayer>, nicks: List<String>, clan: String, noClan: Boolean): List<Ranked> {
+        val res = ArrayList<Ranked>()
+        for (x in players) {
             if (x.banned) continue
             var s = 0.0
-            for (n in nicks) {
-                val v = TextUtil.sim(x.name, n)
-                if (v >= TextUtil.threshold(n, 0.8) && v > s) s = v
-            }
-            if (s == 0.0) continue
+            for (n in nicks) { val v = TextUtil.sim(x.name, n); if (v > s) s = v }
+            if (s < 0.5) continue
             val hasClan = x.clanName.isNotEmpty()
-            s += if (clan.isBlank()) { if (!hasClan) 0.3 else 0.0 }
-                 else if (hasClan && TextUtil.sim(x.clanName, clan) >= TextUtil.threshold(clan, 0.6)) 0.3 else 0.0
-            if (s > best) { best = s; tag = x.tag }
+            var bonus = 0.0
+            if (noClan) { if (!hasClan) bonus = 0.25 }
+            else if (clan.isNotBlank() && hasClan && TextUtil.sim(x.clanName, clan) >= TextUtil.threshold(clan, 0.6)) bonus = 0.3
+            res.add(Ranked(s + bonus, s, x))
         }
-        return tag
+        return res.sortedByDescending { it.total }
     }
 
-    // nicks / clans: варианты распознавания от лучшего к худшему. clans пуст, если у игрока нет клана.
-    fun lookup(nicks: List<String>, clans: List<String>, web: (String) -> String?): JSONObject? {
+    // «Уверенное» совпадение для раннего выхода: почти точное имя и явный отрыв от остальных
+    private fun strictTag(players: List<SitePlayer>, nicks: List<String>, clan: String, noClan: Boolean): String? {
+        val ranked = rankSite(players, nicks, clan, noClan)
+        val top = ranked.firstOrNull() ?: return null
+        val n0 = nicks.firstOrNull() ?: return null
+        return if (top.sim >= maxOf(0.9, TextUtil.threshold(n0, 0.8)) && (ranked.size == 1 || top.total - ranked[1].total >= 0.12)) top.p.tag else null
+    }
+
+    // Уже найденные игроки: повторная встреча с тем же соперником открывается без поиска
+    private val tagCache = ConcurrentHashMap<String, String>()
+    private fun cacheKey(nicks: List<String>, clans: List<String>): String {
+        val n = TextUtil.skeleton(nicks.firstOrNull() ?: "")
+        return if (n.length < 3) "" else n + "|" + TextUtil.skeleton(clans.firstOrNull() ?: "")
+    }
+
+    /**
+     * nicks / clans: варианты распознавания от лучшего к худшему. clans пуст, если у игрока нет клана.
+     * site(запросы): поиск на royaleapi.com; первый запрос загружается страницей, остальные идут из неё одновременно.
+     */
+    fun lookup(nicks: List<String>, clans: List<String>, noClan: Boolean,
+               site: (List<String>, (List<SitePlayer>) -> Boolean) -> SiteOut?): Outcome {
+        val ckey = cacheKey(nicks, clans)
+        if (ckey.isNotEmpty()) tagCache[ckey]?.let { t ->
+            val d = try { lastDeck(t) } catch (_: Exception) { null }
+            if (d != null) return Outcome(d, emptyList(), "из памяти")
+        }
+        val diag = ArrayList<String>()
+        val choices = ArrayList<Choice>()
         var tag: String? = null
-        for (c in clans) { tag = findTag(nicks, c); if (tag != null) break }
+
+        // 1) клан -> участники
+        for (c in clans.take(2)) {
+            val hit = findByClan(nicks, c)
+            diag.add("клан «${c.take(14)}»: ${hit.clans} шт., игроков ${hit.members}")
+            if (hit.tag != null) { tag = hit.tag; break }
+            choices.addAll(hit.choices)
+        }
+
+        // 2) сайт: целый ник, замены похожих символов и «безопасные» куски
         if (tag == null) {
-            val clan = clans.firstOrNull() ?: ""
-            for (n in nicks.take(2)) {
-                val q = TextUtil.searchQuery(n) ?: continue
-                val t = web(q)
-                tag = if (t != null) pickFromSearch(t, nicks, clan) else findTagByNick(n)
-                if (tag != null) break
+            val qs = TextUtil.queryVariants(nicks)
+            val out = if (qs.isEmpty()) null else site(qs) { ps -> strictTag(ps, nicks, clans.firstOrNull() ?: "", noClan) != null }
+            if (out == null) {
+                diag.add("сайт недоступен")
+                tag = nicks.firstOrNull()?.let { findTagByNick(it) }
+            } else {
+                diag.add(out.note)
+                val ranked = rankSite(out.players, nicks, clans.firstOrNull() ?: "", noClan)
+                val top = ranked.firstOrNull()
+                if (top != null && top.sim >= TextUtil.threshold(nicks[0], 0.8) &&
+                    (ranked.size == 1 || top.total - ranked[1].total >= 0.12)) {
+                    tag = top.p.tag
+                } else {
+                    for (r in ranked.take(6)) if (r.sim >= 0.55) choices.add(Choice(r.p.name, r.p.clanName, r.p.tag, r.total))
+                }
             }
         }
-        return tag?.let { lastDeck(it) }
+
+        val deck = tag?.let { lastDeck(it) }
+        if (deck != null && tag != null && ckey.isNotEmpty()) {
+            if (tagCache.size > 200) tagCache.clear()
+            tagCache[ckey] = tag
+        }
+        if (tag != null && deck == null) diag.add("у игрока нет боёв в истории")
+        val uniq = choices.sortedByDescending { it.score }.distinctBy { it.tag }.take(4)
+        return Outcome(deck, if (deck != null) emptyList() else uniq, diag.joinToString(" · "))
     }
 }
