@@ -97,13 +97,13 @@ class MainActivity : Activity() {
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
     private fun openUrl(url: String) {
-        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: Exception) { toast("Не удалось открыть ссылку") }
+        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: Exception) { toast(Lang.t("toast_link")) }
     }
 
     private fun copy(label: String, text: String) {
         val cm = getSystemService(ClipboardManager::class.java)
         cm.setPrimaryClip(ClipData.newPlainText(label, text))
-        toast("Скопировано")
+        toast(Lang.t("toast_copied"))
     }
 
     // ---------- экран ----------
@@ -116,6 +116,28 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(26), dp(18), dp(24))
         }
+
+        // переключатель языка RU | EN
+        val langRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
+        }
+        langRow.addView(TextView(this).apply {
+            text = Lang.t("lang_label") + "  "; setTextColor(Color.parseColor("#8FA3C7")); textSize = 12f
+        })
+        for (code in listOf("ru", "en")) {
+            val on = Lang.cur() == code
+            langRow.addView(TextView(this).apply {
+                text = code.uppercase(); gravity = Gravity.CENTER; textSize = 13f; typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (on) Color.parseColor("#031022") else cyan)
+                background = if (on) shape(cyan, 10) else shape(Color.TRANSPARENT, 10, cyan, 1)
+                layoutParams = LinearLayout.LayoutParams(dp(52), dp(34)).apply { leftMargin = dp(6) }
+                isClickable = true
+                setOnClickListener { if (!on) { Lang.set(code); recreate() } }
+                pressFeedback(this)
+            })
+        }
+        col.addView(langRow)
 
         // шапка
         val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -134,7 +156,7 @@ class MainActivity : Activity() {
             text = "EURUS DECK"; setTextColor(cyan); textSize = 24f; typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.12f
         })
         titles.addView(TextView(this).apply {
-            text = "Колода соперника прямо в бою"; setTextColor(Color.parseColor("#8FA3C7")); textSize = 13f
+            text = Lang.t("tagline"); setTextColor(Color.parseColor("#8FA3C7")); textSize = 13f
         })
         head.addView(titles)
         col.addView(head)
@@ -145,35 +167,35 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         updText = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f }
-        updCard.addView(heading("Доступно обновление"))
+        updCard.addView(heading(Lang.t("upd_title")))
         updCard.addView(updText)
-        updCard.addView(button("Обновить в канале", true) { openUrl(Config.CHANNEL_URL) })
+        updCard.addView(button(Lang.t("upd_btn"), true) { openUrl(Config.CHANNEL_URL) })
         col.addView(updCard)
 
         // подписка
         subCard = card()
-        subCard.addView(heading("Подписка на канал"))
+        subCard.addView(heading(Lang.t("sub_title")))
         subStatus = TextView(this).apply { textSize = 13.5f; setPadding(0, dp(5), 0, 0) }
         subCard.addView(subStatus)
-        subCard.addView(note("Приложение бесплатное, нужна только подписка на ${Config.CHANNEL_NAME}."))
-        subCard.addView(button("Подписаться и подтвердить", true) {
+        subCard.addView(note(Lang.t("sub_note", Config.CHANNEL_NAME)))
+        subCard.addView(button(Lang.t("sub_btn"), true) {
             val link = if (Config.BOT.isNotBlank()) "https://t.me/${Config.BOT}?start=${Access.deviceId(this)}" else Config.CHANNEL_URL
             openUrl(link)
         })
-        subCard.addView(button("Проверить ещё раз", false) {
+        subCard.addView(button(Lang.t("sub_recheck"), false) {
             Access.refresh(this) {
                 refreshUi()
-                toast(if (Access.isSubscribed(this)) "Подписка подтверждена" else "Подписка не найдена")
+                toast(Lang.t(if (Access.isSubscribed(this)) "sub_ok" else "sub_no"))
             }
         })
         col.addView(subCard)
 
         // токен
         val tokCard = card()
-        tokCard.addView(heading("Токен Clash Royale API"))
+        tokCard.addView(heading(Lang.t("tok_title")))
         token = EditText(this).apply {
             setText(prefs.getString("token", "")); setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#55688F")); hint = "Вставь токен сюда"; setSingleLine()
+            setHintTextColor(Color.parseColor("#55688F")); hint = Lang.t("tok_hint"); setSingleLine()
             textSize = 13f
             background = shape(Color.parseColor("#0A1330"), 10, Color.parseColor("#3300F0FF"), 1)
             setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -186,16 +208,16 @@ class MainActivity : Activity() {
         }
         tokCard.addView(token)
         val linkWord = "developer.clashroyale.com"
-        val linkText = SpannableString("Получить токен: $linkWord")
+        val linkText = SpannableString(Lang.t("tok_get") + linkWord)
         val ls = linkText.indexOf(linkWord)
         linkText.setSpan(URLSpan(Config.DEV_URL), ls, ls + linkWord.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         tokCard.addView(TextView(this).apply {
             text = linkText; textSize = 13.5f; setLinkTextColor(cyan)
             movementMethod = LinkMovementMethod.getInstance(); setPadding(0, dp(10), 0, 0)
         })
-        tokCard.addView(note("My Account → Create New Key. В поле IP-адресов ключа укажи:"))
+        tokCard.addView(note(Lang.t("tok_note")))
         tokCard.addView(TextView(this).apply {
-            text = "${Config.PROXY_IP}   (нажми, чтобы скопировать)"; setTextColor(cyan); textSize = 13.5f
+            text = Lang.t("tok_ip", Config.PROXY_IP); setTextColor(cyan); textSize = 13.5f
             setPadding(0, dp(4), 0, 0); isClickable = true
             setOnClickListener { copy("ip", Config.PROXY_IP) }
         })
@@ -203,31 +225,51 @@ class MainActivity : Activity() {
 
         // область ника
         val areaCard = card()
-        areaCard.addView(heading("Область ника и клана"))
+        areaCard.addView(heading(Lang.t("area_title")))
         areaStatus = TextView(this).apply { textSize = 13.5f; setPadding(0, dp(5), 0, 0) }
         areaCard.addView(areaStatus)
-        areaCard.addView(note("Настраивается один раз под твой экран: в бою нажми значок рамки в окне eurus deck и выдели ник и клан соперника."))
+        areaCard.addView(note(Lang.t("area_note")))
         col.addView(areaCard)
 
         // кнопки
-        col.addView(button("Запустить", true) { start() }.also {
+        col.addView(button(Lang.t("btn_start"), true) { start() }.also {
             (it.layoutParams as LinearLayout.LayoutParams).topMargin = dp(18)
         })
-        col.addView(button("Остановить", false) { stopService(Intent(this, CaptureService::class.java)) })
-        col.addView(button("Как работает?", false) { showHelp() })
+        col.addView(button(Lang.t("btn_stop"), false) { stopService(Intent(this, CaptureService::class.java)) })
+        col.addView(button(Lang.t("btn_help"), false) { showHelp() })
 
         // сообщение об ошибке, если приложение падало
         val crash = java.io.File(filesDir, "crash.txt")
         if (crash.exists()) {
             val cc = card()
-            cc.addView(heading("Сообщение об ошибке"))
+            cc.addView(heading(Lang.t("err_title")))
             cc.addView(TextView(this).apply {
                 text = crash.readText().take(900); textSize = 9f; setTextColor(Color.parseColor("#FFAAAA"))
                 setTextIsSelectable(true); setPadding(0, dp(6), 0, 0)
             })
-            cc.addView(button("Очистить", false) { crash.delete(); recreate() })
+            cc.addView(button(Lang.t("btn_clear"), false) { crash.delete(); recreate() })
             col.addView(cc)
         }
+
+        // диагностика: видна только после секретного жеста (7 нажатий на строку «Версия»)
+        val dbgCard = card()
+        dbgCard.addView(heading(Lang.t("dbg_title")))
+        dbgCard.addView(note(Lang.t("dbg_note")))
+        val dbgFile = java.io.File(filesDir, "debug.txt")
+        val dbgTxt = TextView(this).apply {
+            text = if (dbgFile.exists()) dbgFile.readText().takeLast(2500) else Lang.t("dbg_empty")
+            textSize = 9f; setTextColor(Color.parseColor("#B8C7E6")); setTextIsSelectable(true); setPadding(0, dp(6), 0, 0)
+        }
+        val dbgBtn = button(Lang.t(if (prefs.getBoolean("debug", false)) "dbg_on" else "dbg_off"), false) {}
+        dbgBtn.setOnClickListener {
+            val now = !prefs.getBoolean("debug", false)
+            prefs.edit().putBoolean("debug", now).apply()
+            dbgBtn.text = Lang.t(if (now) "dbg_on" else "dbg_off").uppercase()
+        }
+        dbgCard.addView(dbgBtn)
+        dbgCard.addView(dbgTxt)
+        dbgCard.addView(button(Lang.t("dbg_copy"), false) { if (dbgFile.exists()) copy("eurus-debug", dbgFile.readText()) })
+        if (prefs.getBoolean("dev", false)) col.addView(dbgCard)
 
         // канал
         val tg = LinearLayout(this).apply {
@@ -242,14 +284,27 @@ class MainActivity : Activity() {
             setImageResource(R.drawable.tg); layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
         })
         tg.addView(TextView(this).apply {
-            text = "Наш Telegram-канал  ${Config.CHANNEL_NAME}"; setTextColor(Color.WHITE)
+            text = Lang.t("tg_btn", Config.CHANNEL_NAME); setTextColor(Color.WHITE)
             textSize = 15f; typeface = Typeface.DEFAULT_BOLD; setPadding(dp(10), 0, 0, 0)
         })
         col.addView(tg)
 
         col.addView(TextView(this).apply {
-            text = "Версия ${Access.versionName(this@MainActivity)}"; setTextColor(Color.parseColor("#55688F"))
+            text = Lang.t("version", Access.versionName(this@MainActivity)); setTextColor(Color.parseColor("#55688F"))
             textSize = 11f; gravity = Gravity.CENTER; setPadding(0, dp(14), 0, 0)
+            var taps = 0; var lastTap = 0L
+            setOnClickListener {
+                val now = System.currentTimeMillis()
+                taps = if (now - lastTap < 1500) taps + 1 else 1
+                lastTap = now
+                if (taps >= 7) {
+                    taps = 0
+                    val on = !prefs.getBoolean("dev", false)
+                    prefs.edit().putBoolean("dev", on).apply()
+                    if (!on) prefs.edit().putBoolean("debug", false).apply()
+                    recreate()
+                }
+            }
         })
 
         setContentView(ScrollView(this).apply {
@@ -271,19 +326,19 @@ class MainActivity : Activity() {
         subCard.visibility = if (req) View.VISIBLE else View.GONE
         if (req) {
             val ok = Access.isSubscribed(this)
-            subStatus.text = if (ok) "Подписка подтверждена" else "Нужна подписка на ${Config.CHANNEL_NAME}"
+            subStatus.text = if (ok) Lang.t("sub_ok") else Lang.t("sub_need", Config.CHANNEL_NAME)
             subStatus.setTextColor(Color.parseColor(if (ok) "#4ADE80" else "#FF6B7A"))
         }
         val upd = Access.updateAvailable(this)
         updCard.visibility = if (upd) View.VISIBLE else View.GONE
         if (upd) {
-            var s = "Новая версия ${Access.latestName(this)}"
+            var s = Lang.t("upd_new", Access.latestName(this))
             if (Access.notes(this).isNotBlank()) s += "\n" + Access.notes(this)
-            if (Access.updateRequired(this)) s += "\nЭта версия больше не поддерживается."
+            if (Access.updateRequired(this)) s += "\n" + Lang.t("upd_unsupported")
             updText.text = s
         }
         val ready = prefs.getBoolean("calibrated", false)
-        areaStatus.text = if (ready) "Настроена" else "Пока не настроена"
+        areaStatus.text = if (ready) Lang.t("area_ok") else Lang.t("area_no")
         areaStatus.setTextColor(Color.parseColor(if (ready) "#4ADE80" else "#FFB84D"))
     }
 
@@ -291,20 +346,20 @@ class MainActivity : Activity() {
     private fun start() {
         prefs.edit().putString("token", token.text.toString().filter { !it.isWhitespace() }).apply()
         if (Access.updateRequired(this)) {
-            toast("Вышла новая версия, скачай её в канале")
+            toast(Lang.t("toast_update"))
             openUrl(Config.CHANNEL_URL)
             return
         }
         if (!Access.isSubscribed(this)) {
-            toast("Подпишись на ${Config.CHANNEL_NAME} и нажми «Проверить ещё раз»")
+            toast(Lang.t("toast_sub", Config.CHANNEL_NAME))
             return
         }
         if (token.text.toString().isBlank()) {
-            toast("Сначала вставь токен Clash Royale API")
+            toast(Lang.t("toast_token"))
             return
         }
         if (!Settings.canDrawOverlays(this)) {
-            toast("Разреши показ поверх других окон и нажми «Запустить» ещё раз")
+            toast(Lang.t("toast_overlay"))
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
             return
         }
@@ -327,32 +382,13 @@ class MainActivity : Activity() {
     // ---------- «Как работает?» ----------
     private fun showHelp() {
         val tv = TextView(this).apply {
-            text = HELP; setTextColor(Color.parseColor("#DCE6FF")); textSize = 14f
+            text = Lang.t("help_body"); setTextColor(Color.parseColor("#DCE6FF")); textSize = 14f
             setPadding(dp(20), dp(8), dp(20), dp(6)); setLineSpacing(0f, 1.15f)
         }
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle("Как работает?")
+            .setTitle(Lang.t("help_title"))
             .setView(ScrollView(this).apply { addView(tv) })
-            .setPositiveButton("Понятно", null)
+            .setPositiveButton(Lang.t("help_ok"), null)
             .show()
-    }
-
-    companion object {
-        private const val HELP =
-            "1. Подпишись на канал @eurusdeck и подтверди подписку на главном экране.\n\n" +
-            "2. Получи токен Clash Royale API на developer.clashroyale.com (My Account → Create New Key) и вставь его в приложение. В поле IP-адресов ключа укажи 45.79.218.79.\n\n" +
-            "3. Нажми «Запустить», разреши показ поверх других окон и запись экрана, затем открой Clash Royale.\n\n" +
-            "4. Первый раз: в бою нажми значок рамки в окне eurus deck, выдели рамкой ник и клан соперника и нажми «Сохранить». Это делается один раз, чтобы приложение работало на любом экране.\n\n" +
-            "5. Когда в бою виден ник соперника, нажми ПОИСК. Через пару секунд появится его последняя сыгранная колода: карты, их стоимость и средний эликсир. Окно можно перетащить за верхнюю полоску, тап по ней сворачивает окно.\n\n" +
-            "Точность\n" +
-            "Если у соперника есть клан и ник читается чётко, колода находится примерно в 95% случаев.\n\n" +
-            "Когда может не найти\n" +
-            "• у игрока нет клана, а ник очень распространённый: похожих игроков много, приложение выберет наиболее подходящего или не найдёт никого;\n" +
-            "• ник состоит из эмодзи или редких символов, которые не читаются;\n" +
-            "• аккаунт совсем новый и ещё не попал в базу;\n" +
-            "• нет интернета или соединение медленное;\n" +
-            "• токен введён неверно или у ключа указан другой IP.\n\n" +
-            "Важно: показывается колода из последнего сыгранного боя игрока. Если он недавно сменил колоду, она может отличаться от текущей.\n\n" +
-            "Если ник читается неверно, нажми значок рамки в окне и выдели область заново."
     }
 }

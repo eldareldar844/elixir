@@ -32,7 +32,9 @@ class Ocr(private val dir: File) {
         /** Чтение уверенное, повторный кадр не нужен. */
         val sure: Boolean = false,
         /** Чтение остановили раньше: латиница уверенная, остальные распознаватели не запускались. */
-        val fast: Boolean = false
+        val fast: Boolean = false,
+        /** Сырой вывод каждого распознавателя (для диагностики). */
+        val dbg: String = ""
     )
 
     private val latin = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -192,11 +194,26 @@ class Ocr(private val dir: File) {
         val agree = latOk && maskOk && TextUtil.sim(lat, maskT) >= 0.75
         val latSure = latOk && TextUtil.core(lat).length >= 3 && (maskT.isBlank() || agree)
 
+        // Строку клана Tesseract читает всегда: латинский распознаватель любит выдавать кириллицу за латиницу
+        // («PyccKne» вместо «Русские»). Если чисто кириллический результат Tesseract похож на латинский по скелету букв,
+        // латиница была ошибкой: кириллический вариант идёт первым, латинский вторым (по обоим ищем клан).
+        var trEarly: Pair<String, Int>? = null
+        var trDone = false
+        if (!nickLine && tessReady()) {
+            trEarly = try { tess(strip, retry || full) } catch (_: Throwable) { null }
+            trDone = true
+        }
+        val te = trEarly
+        val cyrWins = latSure && te != null && te.second >= 55 && TextUtil.pureCyr(te.first) && TextUtil.sim(lat, te.first) >= 0.6
+        val dbgHead = "lat=[$lat] mask=[$maskT]" + (if (te != null) " tess=[${te.first}]/${te.second}" else "")
+
         if (latSure && !full) {
             big.recycle()
-            val seenF = HashSet<String>()
-            val fastC = listOf(lat, maskT).filter { it.isNotBlank() && TextUtil.isCleanLatin(it) && TextUtil.plausible(it) && seenF.add(TextUtil.skeleton(it)) }
-            return Result(fastC, listOf(lat, maskT).filter { it.isNotBlank() }, sure = true, fast = true)
+            val fastC = ArrayList<String>()
+            if (cyrWins && te != null) fastC.add(te.first)
+            for (x in listOf(lat, maskT)) if (x.isNotBlank() && TextUtil.isCleanLatin(x) && TextUtil.plausible(x)) fastC.add(x)
+            return Result(finish(fastC, nickLine, 5), listOf(lat, maskT).filter { it.isNotBlank() } + listOfNotNull(te?.first),
+                sure = true, fast = true, dbg = dbgHead)
         }
 
         // латиница не уверенная: подключаем остальные распознаватели (параллельно)
@@ -214,20 +231,26 @@ class Ocr(private val dir: File) {
         val koT = txt["ko"].orEmpty(); val dvT = txt["dv"].orEmpty()
 
         // Tesseract нужен, только если латиница не справилась (кириллица и арабский ML Kit не читает)
-        val tr: Pair<String, Int>? = if (!latSure || full) { try { tess(strip, retry || full) } catch (_: Throwable) { null } } else null
+        val tr: Pair<String, Int>? = if (trDone) trEarly else if (!latSure || full) { try { tess(strip, retry || full) } catch (_: Throwable) { null } } else null
         val tessSure = tr != null && tr.second >= 60 && TextUtil.hasCyrArab(tr.first)
 
         val ordered = ArrayList<String>()
         // 1) Tesseract уверенно увидел кириллицу/арабский
         if (tessSure && tr != null) ordered.add(tr.first)
+        else if (cyrWins && te != null) ordered.add(te.first)
         // 2) чистая латиница идёт раньше азиатских алфавитов (их распознаватели на латинице любят выдавать мусор)
         if (latOk) ordered.add(lat)
         if (maskOk) ordered.add(maskT)
         for (x in extra) if (TextUtil.isCleanLatin(x) && TextUtil.plausible(x)) ordered.add(x)
         // 3) азиатские алфавиты (заметная доля букв, без смеси разных алфавитов)
-        if (TextUtil.hasHangul(koT) && !TextUtil.mixedScripts(koT)) ordered.add(koT)
-        if (TextUtil.hasKana(jaT) && !TextUtil.mixedScripts(jaT)) ordered.add(jaT)
-        if (TextUtil.hasHan(zhT) && !TextUtil.hasKana(zhT) && !TextUtil.mixedScripts(zhT)) ordered.add(zhT)
+        // японский (есть кана) надёжнее корейского: корейский распознаватель на японском тексте выдаёт хангыль вперемешку с латиницей («b-FO에03습5»)
+        val jaKana = TextUtil.hasKana(jaT) && !TextUtil.mixedScripts(jaT)
+        val zhHan = TextUtil.hasHan(zhT) && !TextUtil.hasKana(zhT) && !TextUtil.mixedScripts(zhT)
+        val koClean = TextUtil.hasHangul(koT) && !TextUtil.mixedScripts(koT) &&
+            (!(jaKana || zhHan) || TextUtil.onlyScript(koT, Character.UnicodeScript.HANGUL))
+        if (jaKana) ordered.add(jaT)
+        if (koClean) ordered.add(koT)
+        if (zhHan) ordered.add(zhT)
         if (TextUtil.hasDeva(dvT) && !TextUtil.mixedScripts(dvT)) ordered.add(dvT)
         // 4) нечистая латиница и всё остальное от Tesseract
         if (!latOk) ordered.add(lat)
@@ -237,9 +260,19 @@ class Ocr(private val dir: File) {
         val seen = HashSet<String>()
         val unique = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }
         // непохожее на ник (сплошные знаки) уходит в конец списка
-        val cands = (unique.filter { TextUtil.plausible(it) } + unique.filter { !TextUtil.plausible(it) }).take(4)
+        val cands = finish(unique.filter { TextUtil.plausible(it) } + unique.filter { !TextUtil.plausible(it) }, nickLine, 6)
         val raw = listOf(lat, maskT, zhT, jaT, koT, dvT, tr?.first.orEmpty()).filter { it.isNotBlank() }
-        return Result(cands, raw, tessSure || latSure)
+        val dbg = dbgHead + " zh=[$zhT] ja=[$jaT] ko=[$koT] dv=[$dvT]" + (if (tr != null && te == null) " tess=[${tr.first}]/${tr.second}" else "")
+        return Result(cands, raw, tessSure || latSure, dbg = dbg)
+    }
+
+    /** Убирает повторы; для ника добавляет варианты без мусора по краям (значок, рамка) после основных. */
+    private fun finish(list: List<String>, nickLine: Boolean, max: Int): List<String> {
+        val seen = HashSet<String>(); val out = ArrayList<String>()
+        fun add(x: String) { if (x.isNotBlank() && TextUtil.core(x).isNotEmpty() && seen.add(TextUtil.skeleton(x))) out.add(x) }
+        for (x in list) add(x)
+        if (nickLine) for (x in list.take(2)) for (v in TextUtil.junkVariants(x)) add(v)
+        return out.take(max)
     }
 
     fun close() {

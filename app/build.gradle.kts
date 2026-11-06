@@ -11,8 +11,8 @@ android {
         targetSdk = 34
         // номер версии = номер сборки в GitHub Actions (его же указывают в боте: /release НОМЕР)
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionCode = run
-        versionName = "1.$run"
+        versionCode = maxOf(run, 21)
+        versionName = "1.21"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

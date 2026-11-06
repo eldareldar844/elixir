@@ -61,6 +61,13 @@ class CaptureService : Service() {
     private var stable = 0
     private var emptyTicks = 0
     private var doneKey: String? = null
+    @Volatile private var cfNeeded = false
+    @Volatile private var cfSkipUntil = 0L
+    private var verifyView: View? = null
+    private var verifyWeb: WebView? = null
+    private val langListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "lang") main.post { web?.evaluateJavascript("setLang('" + Lang.cur() + "')", null) }
+    }
 
     override fun onBind(i: Intent?): IBinder? = null
 
@@ -70,6 +77,7 @@ class CaptureService : Service() {
         startFg()
         if (!Access.isAllowed(this)) { stopSelf(); return START_NOT_STICKY }
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
+        prefs.registerOnSharedPreferenceChangeListener(langListener)
         api = ApiClient(prefs.getString("token", "") ?: "")
         prefs.getString("region", null)?.split(",")?.mapNotNull { it.trim().toFloatOrNull() }
             ?.takeIf { it.size == 4 }?.let { region = it.toFloatArray() }
@@ -80,7 +88,7 @@ class CaptureService : Service() {
         startCapture(i.getIntExtra("code", 0), data)
         if (!prefs.getBoolean("calibrated", false)) {
             main.postDelayed({ push(JSONObject().put("status", "hint")
-                .put("msg", "Первый запуск: открой бой и нажми значок рамки, чтобы выделить ник и клан соперника")) }, 1500)
+                .put("msg", Lang.t("hint_first"))) }, 1500)
         }
         Thread { try { ocr.ensureTessData() } catch (_: Throwable) {} }.start() // словари кириллицы/арабского, один раз
         } catch (e: Throwable) {
@@ -94,8 +102,8 @@ class CaptureService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel("eurus", "@eurusdeck", NotificationManager.IMPORTANCE_LOW))
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = Notification.Builder(this, "eurus").setContentTitle("@eurusdeck работает")
-            .setContentText("Нажми, чтобы открыть и остановить").setSmallIcon(android.R.drawable.ic_menu_view)
+        val n = Notification.Builder(this, "eurus").setContentTitle(Lang.t("notif_title"))
+            .setContentText(Lang.t("notif_text")).setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentIntent(pi).build()
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(1, n)
@@ -113,7 +121,7 @@ class CaptureService : Service() {
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
-            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } } }, "Android")
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun verify() { showVerify() } }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             val html = assets.open("overlay.html").bufferedReader().readText()
             loadDataWithBaseURL("https://eurus.local/", html, "text/html", "utf-8", null)
@@ -176,23 +184,32 @@ class CaptureService : Service() {
         return bmp
     }
 
-    // Скрытое окно открывает поиск royaleapi.com и отдаёт текст страницы (до 10 секунд)
+    // Что видно на странице поиска: игроки есть / это результаты без игроков / это проверка Cloudflare (на любом языке)
+    private val PAGE_JS = "(function(){var t=document.body?document.body.innerText:'';var n=document.querySelectorAll('a[href^=\\\"/player/\\\"]').length;" +
+        "var cf=(n===0&&t.length<700&&/cloudflare|security|moment|момент|проверк|verify|human|robot/i.test(t+' '+document.title));" +
+        "var ok=n>0||/possible matches|no players|no results/i.test(t)||(!cf&&/Player Search/i.test(t));" +
+        "return JSON.stringify({href:location.href,ok:ok,cf:cf,txt:t});})()"
+
+    // Скрытое окно открывает поиск royaleapi.com и отдаёт текст страницы с результатами (до 18 секунд: проверка Cloudflare идёт ~10 с).
+    // Результатами считается только страница с игроками или фразой «possible matches», проверка Cloudflare на русском тоже не результат.
     private fun fetchSearchText(nick: String): String? {
         searchLoaded = null
         val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
         main.post { searchWeb?.loadUrl(url) }
-        val end = System.currentTimeMillis() + 10_000
+        val end = System.currentTimeMillis() + 18_000
+        var sawCf = false
         while (System.currentTimeMillis() < end) {
             Thread.sleep(500)
             if (searchLoaded == null) continue
             val box = LinkedBlockingQueue<String>()
-            main.post { searchWeb?.evaluateJavascript("document.body ? document.body.innerText : ''") { box.offer(it ?: "") } }
+            main.post { searchWeb?.evaluateJavascript(PAGE_JS) { box.offer(it ?: "") } }
             val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
-            val txt = try { JSONArray("[$raw]").getString(0) } catch (e: Exception) { continue }
-            val low = txt.lowercase()
-            if (txt.length > 150 && !low.contains("just a moment") && !low.contains("checking your browser")
-                && !low.contains("verify you are human")) return txt
+            val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (e: Exception) { continue }
+            val q = try { android.net.Uri.parse(o.optString("href")).getQueryParameter("q") } catch (e: Exception) { null }
+            if (o.optBoolean("cf")) sawCf = true
+            if (o.optBoolean("ok") && q == nick) { cfNeeded = false; return o.optString("txt") }
         }
+        if (sawCf) { cfNeeded = true; cfSkipUntil = System.currentTimeMillis() + 90_000 }
         return null
     }
 
@@ -203,10 +220,11 @@ class CaptureService : Service() {
     // confident(игроки): как только в любом ответе есть уверенное совпадение, остальные ответы не ждём.
     private fun siteSearch(queries: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
         if (queries.isEmpty()) return null
-        val firstText = fetchSearchText(queries[0]) ?: return null
+        if (System.currentTimeMillis() < cfSkipUntil) return ApiClient.SiteOut(emptyList(), "", cf = true) // проверка не пройдена: не ждём впустую
+        val firstText = fetchSearchText(queries[0]) ?: return if (cfNeeded) ApiClient.SiteOut(emptyList(), "", cf = true) else null
         val firstPlayers = ApiClient.parseSearchText(firstText)
         if (firstPlayers.isNotEmpty() && confident(firstPlayers))
-            return ApiClient.SiteOut(firstPlayers, "сайт: быстрый ответ, ${firstPlayers.size} игр.")
+            return ApiClient.SiteOut(firstPlayers, Lang.t("s_fast", firstPlayers.size))
         val players = LinkedHashMap<String, ApiClient.SitePlayer>()
         extraBox.clear()
         val rid = ++siteRun
@@ -249,11 +267,51 @@ class CaptureService : Service() {
         if (players.isEmpty()) {
             // разбор по разметке ничего не дал: берём текст первой страницы
             for (p in firstPlayers) players[p.tag] = p
-            note = "сайт (текст): ${players.size}" + if (answered == 0) ", запросы не ответили" else ""
+            note = Lang.t("s_text", players.size) + (if (answered == 0) Lang.t("s_noans") else "")
         } else {
-            note = "сайт: ${players.size} игр., ответов $answered из ${queries.size}" + if (early) " (не ждали остальные)" else ""
+            note = Lang.t("s_n", players.size, answered, queries.size) + (if (early) Lang.t("s_early") else "")
         }
         return ApiClient.SiteOut(players.values.toList(), note)
+    }
+
+    // Окно ручной проверки сайта (Cloudflare): показывается по кнопке «Пройти проверку», куки общие со скрытым окном поиска
+    private fun showVerify() {
+        main.post {
+            if (verifyView != null) return@post
+            val dm = resources.displayMetrics
+            fun dp(x: Int) = (x * dm.density).toInt()
+            val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xF0050A1F.toInt()) }
+            box.addView(TextView(this).apply {
+                text = Lang.t("verify_title"); setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(12), dp(10), dp(12), dp(8))
+            })
+            val vw = WebView(this).apply {
+                settings.javaScriptEnabled = true; settings.domStorageEnabled = true
+                webViewClient = WebViewClient()
+                loadUrl("https://royaleapi.com/player/search/results?q=eurus")
+            }
+            verifyWeb = vw
+            box.addView(vw, LinearLayout.LayoutParams(-1, dp(300)))
+            val done = Button(this).apply { text = Lang.t("verify_done") }
+            box.addView(done)
+            val lp = WindowManager.LayoutParams(
+                minOf(dm.widthPixels, dp(360)), WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT
+            ).apply { gravity = Gravity.CENTER }
+            done.setOnClickListener {
+                closeVerify()
+                cfNeeded = false; cfSkipUntil = 0L; searchLoaded = null
+                push(JSONObject().put("status", "hint").put("msg", Lang.t("verify_ok")))
+            }
+            verifyView = box
+            wm.addView(box, lp)
+        }
+    }
+
+    private fun closeVerify() {
+        verifyView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        verifyView = null
+        try { verifyWeb?.destroy() } catch (_: Throwable) {}
+        verifyWeb = null
     }
 
     // Пользователь выбрал игрока из списка вариантов
@@ -265,9 +323,9 @@ class CaptureService : Service() {
             val deck = api!!.deck(tag)
             val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
             push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
-            else JSONObject().put("status", "error").put("msg", "у игрока нет боёв в истории"))
+            else JSONObject().put("status", "error").put("msg", Lang.t("err_nobattles")))
         } catch (e: Exception) {
-            push(JSONObject().put("status", "error").put("msg", e.message ?: "ошибка"))
+            push(JSONObject().put("status", "error").put("msg", e.message ?: Lang.t("err_generic")))
         } finally {
             busy.set(false)
         }
@@ -324,7 +382,7 @@ class CaptureService : Service() {
                 main.post {
                     if (bmp == null) {
                         root?.visibility = View.VISIBLE
-                        push(JSONObject().put("status", "error").put("msg", "нет кадра экрана, попробуй ещё раз"))
+                        push(JSONObject().put("status", "error").put("msg", Lang.t("err_noframe")))
                     } else showCalib(bmp)
                 }
             }, 400, TimeUnit.MILLISECONDS)
@@ -343,15 +401,15 @@ class CaptureService : Service() {
         val cv = CalibView(this, region)
         frame.addView(cv, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val hint = TextView(this).apply {
-            text = "Растяни рамку так, чтобы внутри остались только ник и клан соперника.\nСдвинуть: тяни за середину. Изменить размер: тяни за углы и стороны."
+            text = Lang.t("calib_hint")
             setTextColor(Color.WHITE); textSize = 13f
             setPadding(dp(16), dp(12), dp(16), dp(12)); setBackgroundColor(0xDD050A1F.toInt())
         }
         frame.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
             .apply { gravity = Gravity.CENTER_VERTICAL })
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        val cancel = Button(this).apply { text = "ОТМЕНА" }
-        val save = Button(this).apply { text = "СОХРАНИТЬ" }
+        val cancel = Button(this).apply { text = Lang.t("calib_cancel") }
+        val save = Button(this).apply { text = Lang.t("calib_save") }
         bar.addView(cancel); bar.addView(save)
         frame.addView(bar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT)
             .apply { gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; bottomMargin = dp(120) })
@@ -376,7 +434,7 @@ class CaptureService : Service() {
                 .putString("region", r.joinToString(",") { "%.4f".format(java.util.Locale.US, it) })
                 .putBoolean("calibrated", true).apply()
             close()
-            push(JSONObject().put("status", "hint").put("msg", "Область сохранена. Когда виден ник соперника, нажми ПОИСК"))
+            push(JSONObject().put("status", "hint").put("msg", Lang.t("hint_saved")))
         }
         cancel.setOnClickListener { close() }
         calib = frame
@@ -422,7 +480,7 @@ class CaptureService : Service() {
             if (!first.containsKey(k)) first[k] = c
             count[k] = (count[k] ?: 0) + 1
         }
-        return first.keys.sortedByDescending { count[it] ?: 0 }.map { first[it].orEmpty() }.take(4)
+        return first.keys.sortedByDescending { count[it] ?: 0 }.map { first[it].orEmpty() }.take(6)
     }
 
     // Один поиск по нажатию кнопки: кадр -> чтение ника и клана -> поиск игрока -> колода или список вариантов
@@ -430,11 +488,11 @@ class CaptureService : Service() {
         if (!busy.compareAndSet(false, true)) return
         try {
             if (!Access.isAllowed(this)) {
-                push(JSONObject().put("status", "error").put("msg", "Открой приложение и подтверди подписку на @eurusdeck"))
+                push(JSONObject().put("status", "error").put("msg", Lang.t("err_sub")))
                 return
             }
             if (!getSharedPreferences("eurus", MODE_PRIVATE).getBoolean("calibrated", false)) {
-                push(JSONObject().put("status", "hint").put("msg", "Сначала выдели область: нажми значок рамки и обведи ник и клан соперника"))
+                push(JSONObject().put("status", "hint").put("msg", Lang.t("hint_calib")))
                 startCalibration()
                 return
             }
@@ -446,12 +504,14 @@ class CaptureService : Service() {
             var noBadge = false
             var gotFrame = false
             var fastNick = false
+            val dbgOn = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
+            val dbg = StringBuilder()
             // До трёх кадров: следующий берём, только если ник прочитан неуверенно
             for (attempt in 0 until 3) {
                 val fr = grabStrips()
                 if (fr == null) {
                     if (!gotFrame) {
-                        push(JSONObject().put("status", "error").put("msg", "нет кадра экрана, попробуй ещё раз"))
+                        push(JSONObject().put("status", "error").put("msg", Lang.t("err_noframe")))
                         return
                     }
                     break
@@ -464,6 +524,11 @@ class CaptureService : Service() {
                 val clanF = if (needClan) ioPool.submit(java.util.concurrent.Callable { ocr.read(fr.clan, retry, false) }) else null
                 val nickR = ocr.read(fr.nick, retry, true)
                 val clanR = try { clanF?.get(20, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                if (dbgOn) {
+                    dbg.append("#${attempt + 1} nick: ${nickR.dbg}\n")
+                    if (clanR != null) dbg.append("#${attempt + 1} clan: ${clanR.dbg}\n")
+                    if (attempt == 0) { saveDbg(fr.nick, "eurus_nick_$t0.png"); saveDbg(fr.clan, "eurus_clan_$t0.png") }
+                }
                 fr.nick.recycle(); fr.clan.recycle()
                 nickLists.add(nickR.candidates)
                 if (nickR.fast) fastNick = true
@@ -476,17 +541,19 @@ class CaptureService : Service() {
             val noClan = TextUtil.isNoClan(clanRaw) || (clanTexts.isEmpty() && noBadge)
             // «Не в клане» никогда не считаем ни ником, ни кланом
             var nicks = mergeCands(nickLists).filterNot { TextUtil.isNoClan(listOf(it)) }
-            val clans = if (noClan) emptyList() else clanTexts
+            // в строке клана тег вместо названия («Клан: #8ROJOVPL»): ищем клан прямо по тегу
+            val clanTag = if (noClan) null else TextUtil.extractClanTag(clanRaw)
+            val clans = if (noClan || clanTag != null) emptyList() else clanTexts
             val tOcr = System.currentTimeMillis() - t0
-            val hint = if (ocr.tessReady()) "" else "кириллица/арабский: словари ещё скачиваются"
+            val hint = if (ocr.tessReady()) "" else Lang.t("hint_tess")
             if (nicks.isEmpty()) {
                 push(JSONObject().put("status", "error").put("hint", hint)
-                    .put("msg", "ник не распознан (возможно, только эмодзи/символы). Нажми ПОИСК ещё раз"))
+                    .put("msg", Lang.t("err_nonick")))
                 return
             }
             push(JSONObject().put("status", "searching").put("nick", nicks[0]))
             val t1 = System.currentTimeMillis()
-            var out = api!!.lookup(nicks, clans, noClan) { q, ok -> siteSearch(q, ok) }
+            var out = api!!.lookup(nicks, clans, noClan, clanTag) { q, ok -> siteSearch(q, ok) }
             // Быстрое чтение (только латиница) не нашло игрока: один раз перечитываем ник всеми распознавателями
             if (out.deck == null && fastNick) {
                 push(JSONObject().put("status", "searching").put("nick", nicks[0]))
@@ -497,32 +564,65 @@ class CaptureService : Service() {
                     val more = r2.candidates.filter { TextUtil.skeleton(it) !in have }
                     if (more.isNotEmpty()) {
                         val all = (more + nicks).take(4)
-                        val out2 = api!!.lookup(all, clans, noClan) { q, ok -> siteSearch(q, ok) }
+                        val out2 = api!!.lookup(all, clans, noClan, clanTag) { q, ok -> siteSearch(q, ok) }
                         if (out2.deck != null || out2.choices.isNotEmpty()) { out = out2; nicks = all }
                     }
                 }
             }
             val times = JSONObject().put("ocr", tOcr).put("find", System.currentTimeMillis() - t1)
+            if (dbgOn) writeDebug(dbg, nicks, clans, clanTag, noClan, out, tOcr, System.currentTimeMillis() - t1)
             when {
                 out.deck != null -> push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times))
                 out.choices.isNotEmpty() -> {
                     val arr = JSONArray()
                     for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag))
                     push(JSONObject().put("status", "choose").put("nick", nicks[0]).put("choices", arr)
-                        .put("diag", out.diag).put("t", times))
+                        .put("diag", out.diag).put("cf", out.cf).put("t", times))
                 }
                 else -> push(JSONObject().put("status", "notfound").put("nick", nicks[0])
                     .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint)
-                    .put("diag", out.diag).put("t", times))
+                    .put("diag", out.diag).put("cf", out.cf).put("t", times))
             }
         } catch (e: Exception) {
-            push(JSONObject().put("status", "error").put("msg", e.message ?: "ошибка"))
+            push(JSONObject().put("status", "error").put("msg", e.message ?: Lang.t("err_generic")))
         } finally {
             busy.set(false)
         }
     }
 
+    // Диагностика (включается в главном меню): кадры ника и клана в Pictures/eurus-debug и текст последних поисков
+    private fun saveDbg(bmp: Bitmap, name: String) {
+        if (Build.VERSION.SDK_INT < 29) return
+        try {
+            val v = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/eurus-debug")
+            }
+            val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v) ?: return
+            contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        } catch (_: Throwable) {}
+    }
+
+    private fun writeDebug(ocrLog: StringBuilder, nicks: List<String>, clans: List<String>, tag: String?, noClan: Boolean,
+                           out: ApiClient.Outcome, tOcr: Long, tFind: Long) {
+        try {
+            val f = java.io.File(filesDir, "debug.txt")
+            val sb = StringBuilder()
+            sb.append("== ").append(java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())).append(" v").append(Access.versionName(this)).append('\n')
+            sb.append(ocrLog)
+            sb.append("nicks=").append(nicks).append(" clans=").append(clans).append(" tag=").append(tag).append(" noClan=").append(noClan).append('\n')
+            sb.append("queries=").append(TextUtil.queryVariants(nicks)).append('\n')
+            sb.append("result=").append(if (out.deck != null) "deck " + out.deck.optString("player") else "choices " + out.choices.joinToString { it.name })
+                .append(" | ").append(out.diag).append(" | ocr ").append(tOcr).append(" ms, find ").append(tFind).append(" ms\n\n")
+            val old = if (f.exists()) f.readText() else ""
+            f.writeText((old + sb).takeLast(6000))
+        } catch (_: Throwable) {}
+    }
+
     override fun onDestroy() {
+        try { getSharedPreferences("eurus", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(langListener) } catch (_: Throwable) {}
+        closeVerify()
         exec.shutdownNow()
         ioPool.shutdownNow()
         try { ocr.close() } catch (_: Throwable) {}

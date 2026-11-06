@@ -68,10 +68,30 @@ object TextUtil {
 
     private fun rev(s: String): String { val a = cps(s); a.reverse(); return String(a, 0, a.size) }
 
-    /** 0..1. Для арабского/иврита учитывает, что OCR мог отдать строку в обратном порядке. */
-    fun sim(a: String, b: String): Double {
+    private fun lcs(a: IntArray, b: IntArray): Int {
+        var prev = IntArray(b.size + 1)
+        for (i in 1..a.size) {
+            val cur = IntArray(b.size + 1)
+            for (j in 1..b.size)
+                cur[j] = if (a[i - 1] == b[j - 1]) prev[j - 1] + 1 else maxOf(prev[j], cur[j - 1])
+            prev = cur
+        }
+        return prev[b.size]
+    }
+
+    /** OCR потерял несколько букв длинного ника: общая подпоследовательность / короткая строка, со штрафом за разницу длин. */
+    private fun fuzzySk(x: String, y: String): Double {
+        val a = cps(x); val b = cps(y)
+        val mn = minOf(a.size, b.size); val mx = maxOf(a.size, b.size)
+        if (mn < 6 || mn * 2 < mx) return 0.0
+        return lcs(a, b).toDouble() / mn * Math.sqrt(mn.toDouble() / mx) * 0.95
+    }
+
+    /** 0..1. Для арабского/иврита учитывает, что OCR мог отдать строку в обратном порядке. fuzzy: учитывать потерянные буквы. */
+    fun sim(a: String, b: String, fuzzy: Boolean = true): Double {
         val x = skeleton(a); val y = skeleton(b)
         var best = simSk(x, y)
+        if (fuzzy) best = maxOf(best, fuzzySk(x, y))
         if (hasRtl(x) || hasRtl(y)) best = maxOf(best, simSk(rev(x), y), simSk(x, rev(y)))
         return best
     }
@@ -92,6 +112,12 @@ object TextUtil {
     fun hasKana(s: String) = hasScript(s, Character.UnicodeScript.HIRAGANA, Character.UnicodeScript.KATAKANA)
     fun hasHan(s: String) = hasScript(s, Character.UnicodeScript.HAN)
     fun hasDeva(s: String) = hasScript(s, Character.UnicodeScript.DEVANAGARI)
+    /** Все буквы строки принадлежат одному алфавиту (без латиницы и цифр-вставок среди букв). */
+    fun onlyScript(s: String, sc: Character.UnicodeScript): Boolean {
+        val letters = cps(s).filter { Character.isLetter(it) }
+        return letters.isNotEmpty() && letters.all { Character.UnicodeScript.of(it) == sc }
+    }
+
     fun hasCyrArab(s: String) = scriptCount(s, Character.UnicodeScript.CYRILLIC, Character.UnicodeScript.ARABIC) >= 2
 
     private fun isLatinLike(s: String): Boolean =
@@ -130,16 +156,17 @@ object TextUtil {
     private val RISKY_SPLIT = Regex("[1lI|i0Oo5S8B\\s]+")
 
     /**
-     * Запросы для поиска на сайте. Сайт ищет по части ника, поэтому одна неверная буква ломает запрос целиком.
-     * Даём целый ник, варианты с заменой похожих символов и «безопасные» куски без подозрительных символов.
+     * Запросы для поиска на сайте. Сайт ищет только по НАЧАЛУ ника (elqdar2004 находится по «elqdar», но не по «qdar2004»),
+     * поэтому все варианты начинаются с начала строки: целый ник, замены похожих символов, первое слово, начало 6 и 4 символа.
+     * Единственное исключение: вариант без первого символа (мусор от значка или рамки часто попадает в начало).
      */
-    fun queryVariants(nicks: List<String>, max: Int = 6): List<String> {
+    fun queryVariants(nicks: List<String>, max: Int = 7): List<String> {
         val out = LinkedHashSet<String>()
         fun add(q: String?) {
             val t = q?.trim().orEmpty()
             if (t.isNotEmpty() && core(t).length >= 3) out.add(t)
         }
-        for ((idx, n) in nicks.take(2).withIndex()) {
+        for ((idx, n) in nicks.take(3).withIndex()) {
             val q = searchQuery(n) ?: continue
             add(q)
             if (idx > 0) continue
@@ -148,13 +175,59 @@ object TextUtil {
                 val alt = FLIP[q[i]] ?: continue
                 add(q.substring(0, i) + alt + q.substring(i + 1))
                 flips++
-                if (flips >= 3) break
+                if (flips >= 2) break
             }
-            q.split(RISKY_SPLIT).filter { it.length >= 4 }.maxByOrNull { it.length }?.let { add(it) }
-            q.split(' ').filter { it.length >= 4 }.maxByOrNull { it.length }?.let { add(it) }
-            if (q.length >= 8) add(q.dropLast(2))
+            q.split(' ').firstOrNull()?.takeIf { it.length >= 3 }?.let { add(it) }
+            if (q.length >= 7) add(q.take(6))
+            if (q.length >= 5) add(q.take(4))
+            if (q.length >= 5) add(q.drop(1))
         }
         return out.take(max)
+    }
+
+    /** Запросы для поиска клана по названию: целое, самое длинное слово, начало 6 и 4 символа, без первого и без двух последних символов. */
+    fun clanQueryVariants(clan: String, max: Int = 5): List<String> {
+        val q = searchQuery(clan) ?: return emptyList()
+        val out = LinkedHashSet<String>()
+        fun add(x: String?) { val t = x?.trim().orEmpty(); if (t.length >= 3 && core(t).length >= 3) out.add(t) }
+        add(q)
+        add(q.split(' ').maxByOrNull { it.length })
+        if (q.length >= 7) add(q.take(6))
+        if (q.length >= 5) add(q.take(4))
+        if (q.length >= 5) add(q.drop(1))
+        if (q.length >= 6) add(q.dropLast(2))
+        return out.take(max)
+    }
+
+    /** Варианты ника без «мусора» по краям: хвостовой значок («Yues/i |» -> «Yues»), лишняя первая буква от рамки («LeMRe» -> «eMRe»). */
+    fun junkVariants(s: String): List<String> {
+        val out = LinkedHashSet<String>()
+        val v1 = s.trim().trimEnd { !it.isLetterOrDigit() }
+        val v2 = v1.replace(Regex("[^\\p{L}\\p{N}]\\p{L}$"), "").trimEnd { !it.isLetterOrDigit() }
+        val t = s.trim()
+        val v3 = if (t.length >= 5 && t[0] in "LlIi|1[]!") t.drop(1).trimStart { !it.isLetterOrDigit() } else ""
+        for (v in listOf(v1, v2, v3)) if (v != s.trim() && core(v).length >= 3) out.add(v)
+        return out.toList()
+    }
+
+    // ---- тег клана вместо названия («Клан: #8ROJOVPL»; OCR читает «KnaH: #8ROJOVP») ----
+    const val TAG_ALPHA = "0289PYLQGRJCUV"
+
+    /** Тег клана из строки клана без «#», исправляя похожие символы (O→0, B→8). null, если тега нет. */
+    fun extractClanTag(texts: List<String>): String? {
+        val re = Regex("#\\s*([A-Za-z0-9]{5,11})")
+        for (t in texts) {
+            val m = re.find(t) ?: continue
+            val fixed = m.groupValues[1].uppercase().map { c -> when (c) { 'O', 'D' -> '0'; 'B' -> '8'; 'Z' -> '2'; else -> c } }.joinToString("")
+            if (fixed.all { it in TAG_ALPHA }) return fixed
+        }
+        return null
+    }
+
+    /** Почти только кириллица (для выбора между латинским «PyccKne» и настоящим «Русские»). */
+    fun pureCyr(s: String): Boolean {
+        val n = letterCount(s)
+        return n >= 3 && scriptCount(s, Character.UnicodeScript.CYRILLIC) * 100 >= n * 85
     }
 
     /** Для не-латиницы OCR менее точен, порог сходства мягче. */
@@ -176,5 +249,5 @@ object TextUtil {
     private val NO_CLAN = listOf("не в клане", "no clan", "not in a clan")
 
     fun isNoClan(texts: List<String>): Boolean =
-        texts.any { t -> t.isNotBlank() && NO_CLAN.any { sim(t, it) >= 0.72 } }
+        texts.any { t -> t.isNotBlank() && NO_CLAN.any { sim(t, it, false) >= 0.72 } }
 }

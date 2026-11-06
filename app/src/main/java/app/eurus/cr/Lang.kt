@@ -1,0 +1,147 @@
+package app.eurus.cr
+
+import android.content.Context
+import java.util.Locale
+
+/** Язык интерфейса RU / EN. Выбор хранится в настройках, по умолчанию берётся из системы. */
+object Lang {
+    @Volatile private var app: Context? = null
+    fun init(ctx: Context) { app = ctx.applicationContext }
+    private fun prefs() = app?.getSharedPreferences("eurus", Context.MODE_PRIVATE)
+
+    fun cur(): String {
+        val s = prefs()?.getString("lang", null)
+        if (s == "ru" || s == "en") return s
+        return if (Locale.getDefault().language in setOf("ru", "uk", "be", "kk")) "ru" else "en"
+    }
+
+    fun set(l: String) { prefs()?.edit()?.putString("lang", l)?.apply() }
+
+    fun t(key: String, vararg a: Any?): String {
+        val p = S[key] ?: return key
+        val s = if (cur() == "ru") p.first else p.second
+        return if (a.isEmpty()) s else String.format(s, *a)
+    }
+
+    private val S: Map<String, Pair<String, String>> = mapOf(
+        // ---------- главный экран ----------
+        "tagline" to ("Колода соперника прямо в бою" to "Opponent's deck right in the match"),
+        "upd_title" to ("Доступно обновление" to "Update available"),
+        "upd_btn" to ("Обновить в канале" to "Update in channel"),
+        "upd_new" to ("Новая версия %s" to "New version %s"),
+        "upd_unsupported" to ("Эта версия больше не поддерживается." to "This version is no longer supported."),
+        "sub_title" to ("Подписка на канал" to "Channel subscription"),
+        "sub_note" to ("Приложение бесплатное, нужна только подписка на %s." to "The app is free, you only need to subscribe to %s."),
+        "sub_btn" to ("Подписаться и подтвердить" to "Subscribe and confirm"),
+        "sub_recheck" to ("Проверить ещё раз" to "Check again"),
+        "sub_ok" to ("Подписка подтверждена" to "Subscription confirmed"),
+        "sub_no" to ("Подписка не найдена" to "Subscription not found"),
+        "sub_need" to ("Нужна подписка на %s" to "Subscription to %s required"),
+        "tok_title" to ("Токен Clash Royale API" to "Clash Royale API token"),
+        "tok_hint" to ("Вставь токен сюда" to "Paste the token here"),
+        "tok_get" to ("Получить токен: " to "Get a token: "),
+        "tok_note" to ("My Account → Create New Key. В поле IP-адресов ключа укажи:" to "My Account → Create New Key. In the key's IP address field enter:"),
+        "tok_ip" to ("%s   (нажми, чтобы скопировать)" to "%s   (tap to copy)"),
+        "area_title" to ("Область ника и клана" to "Nick and clan area"),
+        "area_note" to ("Настраивается один раз под твой экран: в бою нажми значок рамки в окне eurus deck и выдели ник и клан соперника." to
+            "Set up once for your screen: in a match tap the frame icon in the eurus deck window and select the opponent's nick and clan."),
+        "area_ok" to ("Настроена" to "Configured"),
+        "area_no" to ("Пока не настроена" to "Not configured yet"),
+        "btn_start" to ("Запустить" to "Start"),
+        "btn_stop" to ("Остановить" to "Stop"),
+        "btn_help" to ("Как работает?" to "How it works"),
+        "err_title" to ("Сообщение об ошибке" to "Error message"),
+        "btn_clear" to ("Очистить" to "Clear"),
+        "tg_btn" to ("Наш Telegram-канал  %s" to "Our Telegram channel  %s"),
+        "version" to ("Версия %s" to "Version %s"),
+        "toast_link" to ("Не удалось открыть ссылку" to "Could not open the link"),
+        "toast_copied" to ("Скопировано" to "Copied"),
+        "toast_update" to ("Вышла новая версия, скачай её в канале" to "A new version is out, download it from the channel"),
+        "toast_sub" to ("Подпишись на %s и нажми «Проверить ещё раз»" to "Subscribe to %s and tap “Check again”"),
+        "toast_token" to ("Сначала вставь токен Clash Royale API" to "Paste your Clash Royale API token first"),
+        "toast_overlay" to ("Разреши показ поверх других окон и нажми «Запустить» ещё раз" to "Allow display over other apps and tap “Start” again"),
+        "help_title" to ("Как работает?" to "How it works"),
+        "help_ok" to ("Понятно" to "Got it"),
+        "dbg_title" to ("Диагностика" to "Diagnostics"),
+        "dbg_on" to ("Сохранять данные последнего поиска: ВКЛ" to "Save last search data: ON"),
+        "dbg_off" to ("Сохранять данные последнего поиска: ВЫКЛ" to "Save last search data: OFF"),
+        "dbg_note" to ("Включи, сделай поиск и нажми «Скопировать», затем пришли текст разработчику. Кадры ника и клана сохраняются в Pictures/eurus-debug." to
+            "Turn on, run a search and tap “Copy”, then send the text to the developer. Nick and clan frames are saved to Pictures/eurus-debug."),
+        "dbg_copy" to ("Скопировать" to "Copy"),
+        "dbg_empty" to ("Пока нет данных" to "No data yet"),
+        "lang_label" to ("Язык" to "Language"),
+        "help_body" to (
+            "1. Подпишись на канал @eurusdeck и подтверди подписку на главном экране.\n\n" +
+            "2. Получи токен Clash Royale API на developer.clashroyale.com (My Account → Create New Key) и вставь его в приложение. В поле IP-адресов ключа укажи 45.79.218.79.\n\n" +
+            "3. Нажми «Запустить», разреши показ поверх других окон и запись экрана, затем открой Clash Royale.\n\n" +
+            "4. Первый раз: в бою нажми значок рамки в окне eurus deck, выдели рамкой ник и клан соперника и нажми «Сохранить». Это делается один раз, чтобы приложение работало на любом экране.\n\n" +
+            "5. Когда в бою виден ник соперника, нажми ПОИСК. Через пару секунд появится его последняя сыгранная колода: карты, их стоимость и средний эликсир. Окно можно перетащить за верхнюю полоску, тап по ней сворачивает окно.\n\n" +
+            "Точность\n" +
+            "Если у соперника есть клан и ник читается чётко, колода находится примерно в 95% случаев.\n\n" +
+            "Когда может не найти\n" +
+            "• у игрока нет клана, а ник очень распространённый: похожих игроков много, приложение выберет наиболее подходящего или не найдёт никого;\n" +
+            "• ник состоит из эмодзи или редких символов, которые не читаются;\n" +
+            "• аккаунт совсем новый и ещё не попал в базу;\n" +
+            "• нет интернета или соединение медленное;\n" +
+            "• токен введён неверно или у ключа указан другой IP;\n" +
+            "• сайт royaleapi.com просит проверку: в окне появится кнопка «Пройти проверку», пройди её один раз.\n\n" +
+            "Важно: показывается колода из последнего сыгранного боя игрока. Если он недавно сменил колоду, она может отличаться от текущей.\n\n" +
+            "Если ник читается неверно, нажми значок рамки в окне и выдели область заново."
+            to
+            "1. Subscribe to the @eurusdeck channel and confirm the subscription on the main screen.\n\n" +
+            "2. Get a Clash Royale API token at developer.clashroyale.com (My Account → Create New Key) and paste it into the app. In the key's IP address field enter 45.79.218.79.\n\n" +
+            "3. Tap “Start”, allow display over other apps and screen recording, then open Clash Royale.\n\n" +
+            "4. First time: in a match tap the frame icon in the eurus deck window, select the opponent's nick and clan with the frame and tap “Save”. You do this once so the app works on any screen.\n\n" +
+            "5. When the opponent's nick is visible in a match, tap SEARCH. In a couple of seconds you will see their last played deck: cards, their cost and the average elixir. You can drag the window by the top strip, a tap on it collapses the window.\n\n" +
+            "Accuracy\n" +
+            "If the opponent has a clan and the nick is read clearly, the deck is found in about 95% of cases.\n\n" +
+            "When it may fail\n" +
+            "• the player has no clan and the nick is very common: there are many similar players, the app will pick the best match or find nobody;\n" +
+            "• the nick consists of emoji or rare symbols that cannot be read;\n" +
+            "• the account is brand new and not in the database yet;\n" +
+            "• there is no internet or the connection is slow;\n" +
+            "• the token is wrong or the key has a different IP;\n" +
+            "• royaleapi.com asks for a check: a “Verify” button will appear in the window, pass it once.\n\n" +
+            "Important: the deck from the player's last played battle is shown. If they changed the deck recently, it may differ from the current one.\n\n" +
+            "If the nick is read incorrectly, tap the frame icon in the window and select the area again."
+        ),
+
+        // ---------- оверлей и служба ----------
+        "notif_title" to ("@eurusdeck работает" to "@eurusdeck is running"),
+        "notif_text" to ("Нажми, чтобы открыть и остановить" to "Tap to open and stop"),
+        "hint_first" to ("Первый запуск: открой бой и нажми значок рамки, чтобы выделить ник и клан соперника" to
+            "First launch: open a match and tap the frame icon to select the opponent's nick and clan"),
+        "err_sub" to ("Открой приложение и подтверди подписку на @eurusdeck" to "Open the app and confirm your @eurusdeck subscription"),
+        "hint_calib" to ("Сначала выдели область: нажми значок рамки и обведи ник и клан соперника" to
+            "Select the area first: tap the frame icon and outline the opponent's nick and clan"),
+        "err_noframe" to ("нет кадра экрана, попробуй ещё раз" to "no screen frame, try again"),
+        "calib_hint" to ("Растяни рамку так, чтобы внутри остались только ник и клан соперника.\nСдвинуть: тяни за середину. Изменить размер: тяни за углы и стороны." to
+            "Stretch the frame so that only the opponent's nick and clan stay inside.\nMove: drag the middle. Resize: drag the corners and sides."),
+        "calib_cancel" to ("ОТМЕНА" to "CANCEL"),
+        "calib_save" to ("СОХРАНИТЬ" to "SAVE"),
+        "hint_saved" to ("Область сохранена. Когда виден ник соперника, нажми ПОИСК" to "Area saved. When the opponent's nick is visible, tap SEARCH"),
+        "err_nonick" to ("ник не распознан (возможно, только эмодзи/символы). Нажми ПОИСК ещё раз" to
+            "nick not recognized (maybe only emoji/symbols). Tap SEARCH again"),
+        "hint_tess" to ("кириллица/арабский: словари ещё скачиваются" to "Cyrillic/Arabic: dictionaries are still downloading"),
+        "err_nobattles" to ("у игрока нет боёв в истории" to "the player has no battles in history"),
+        "err_generic" to ("ошибка" to "error"),
+        "verify_title" to ("Пройди проверку сайта, затем нажми «ГОТОВО»" to "Pass the site check, then tap “DONE”"),
+        "verify_done" to ("ГОТОВО" to "DONE"),
+        "verify_ok" to ("Проверка завершена. Нажми ПОИСК" to "Check finished. Tap SEARCH"),
+
+        // ---------- поиск (диагностика в оверлее) ----------
+        "d_mem" to ("из памяти" to "from cache"),
+        "d_clan" to ("клан «%s»: %d шт., игроков %d" to "clan “%s”: %d found, %d players"),
+        "d_tag" to ("тег клана #%s: игроков %d" to "clan tag #%s: %d players"),
+        "d_nosite" to ("сайт недоступен" to "site unavailable"),
+        "d_cf" to ("сайт: нужна проверка" to "site: verification needed"),
+        "e_net" to ("нет связи с сервером API (%s)" to "no connection to the API server (%s)"),
+        "e_drop" to ("обрыв" to "dropped"),
+        "e_api" to ("ошибка API" to "API error"),
+        "s_fast" to ("сайт: быстрый ответ, %d игр." to "site: quick reply, %d players"),
+        "s_text" to ("сайт (текст): %d" to "site (text): %d"),
+        "s_noans" to (", запросы не ответили" to ", requests got no reply"),
+        "s_n" to ("сайт: %d игр., ответов %d из %d" to "site: %d players, %d of %d replies"),
+        "s_early" to (" (не ждали остальные)" to " (did not wait for the rest)")
+    )
+}
