@@ -27,7 +27,7 @@ object Lang {
         // ---------- главный экран ----------
         "tagline" to ("Колода соперника прямо в бою" to "Opponent's deck right in the match"),
         "upd_title" to ("Доступно обновление" to "Update available"),
-        "upd_btn" to ("Обновить в канале" to "Update in channel"),
+        "upd_btn" to ("Скачать обновление" to "Download update"),
         "upd_new" to ("Новая версия %s" to "New version %s"),
         "upd_unsupported" to ("Эта версия больше не поддерживается." to "This version is no longer supported."),
         "sub_title" to ("Подписка на канал" to "Channel subscription"),
@@ -56,7 +56,7 @@ object Lang {
         "version" to ("Версия %s" to "Version %s"),
         "toast_link" to ("Не удалось открыть ссылку" to "Could not open the link"),
         "toast_copied" to ("Скопировано" to "Copied"),
-        "toast_update" to ("Вышла новая версия, скачай её в канале" to "A new version is out, download it from the channel"),
+        "toast_update" to ("Вышла новая версия, скачай её в боте" to "A new version is out, download it from the bot"),
         "toast_sub" to ("Подпишись на %s и нажми «Проверить ещё раз»" to "Subscribe to %s and tap “Check again”"),
         "toast_token" to ("Сначала вставь токен Clash Royale API" to "Paste your Clash Royale API token first"),
         "toast_overlay" to ("Разреши показ поверх других окон и нажми «Запустить» ещё раз" to "Allow display over other apps and tap “Start” again"),
@@ -69,13 +69,23 @@ object Lang {
             "Turn on, run a search and tap “Copy”, then send the text to the developer. Nick and clan frames are saved to Pictures/eurus-debug."),
         "dbg_copy" to ("Скопировать" to "Copy"),
         "dbg_empty" to ("Пока нет данных" to "No data yet"),
+        "ov_title" to ("Окно оверлея" to "Overlay window"),
+        "ov_note" to ("Изменения применяются сразу. Положение запоминается: перетащи окно за верхнюю полоску. Тап по полоске сворачивает окно в значок, тап по значку возвращает его." to
+            "Changes apply instantly. The position is remembered: drag the window by the top strip. A tap on the strip collapses the window into an icon, a tap on the icon restores it."),
+        "ov_alpha" to ("Прозрачность: %d%%" to "Opacity: %d%%"),
+        "ov_size" to ("Размер: %d%%" to "Size: %d%%"),
+        "ov_theme" to ("Тема" to "Theme"),
+        "ov_dark" to ("Тёмная" to "Dark"),
+        "ov_light" to ("Светлая" to "Light"),
+        "ov_color" to ("Цвет" to "Color"),
+        "ov_reset" to ("Сбросить окно" to "Reset window"),
         "lang_label" to ("Язык" to "Language"),
         "help_body" to (
             "1. Подпишись на канал @eurusdeck и подтверди подписку на главном экране.\n\n" +
             "2. Получи токен Clash Royale API на developer.clashroyale.com (My Account → Create New Key) и вставь его в приложение. В поле IP-адресов ключа укажи 45.79.218.79.\n\n" +
             "3. Нажми «Запустить», разреши показ поверх других окон и запись экрана, затем открой Clash Royale.\n\n" +
             "4. Первый раз: в бою нажми значок рамки в окне eurus deck, выдели рамкой ник и клан соперника и нажми «Сохранить». Это делается один раз, чтобы приложение работало на любом экране.\n\n" +
-            "5. Когда в бою виден ник соперника, нажми ПОИСК. Через пару секунд появится его последняя сыгранная колода: карты, их стоимость и средний эликсир. Окно можно перетащить за верхнюю полоску, тап по ней сворачивает окно.\n\n" +
+            "5. Когда в бою виден ник соперника, нажми ПОИСК. Через пару секунд появится его последняя сыгранная колода: карты, их стоимость и средний эликсир. Окно можно перетащить за верхнюю полоску, тап по ней сворачивает окно в значок с логотипом, тап по значку возвращает его. Размер, прозрачность, тему и цвет окна можно изменить в главном меню.\n\n" +
             "Точность\n" +
             "Если у соперника есть клан и ник читается чётко, колода находится примерно в 95% случаев.\n\n" +
             "Когда может не найти\n" +
@@ -86,13 +96,13 @@ object Lang {
             "• токен введён неверно или у ключа указан другой IP;\n" +
             "• сайт royaleapi.com просит проверку: в окне появится кнопка «Пройти проверку», пройди её один раз.\n\n" +
             "Важно: показывается колода из последнего сыгранного боя игрока. Если он недавно сменил колоду, она может отличаться от текущей.\n\n" +
-            "Если ник читается неверно, нажми значок рамки в окне и выдели область заново."
+            "Если ник читается неверно, нажми значок рамки в окне и выдели область заново.\n\nСтатистика: приложение анонимно отправляет случайный номер установки и число поисков и найденных колод. Ники, кланы и данные игры не отправляются."
             to
             "1. Subscribe to the @eurusdeck channel and confirm the subscription on the main screen.\n\n" +
             "2. Get a Clash Royale API token at developer.clashroyale.com (My Account → Create New Key) and paste it into the app. In the key's IP address field enter 45.79.218.79.\n\n" +
             "3. Tap “Start”, allow display over other apps and screen recording, then open Clash Royale.\n\n" +
             "4. First time: in a match tap the frame icon in the eurus deck window, select the opponent's nick and clan with the frame and tap “Save”. You do this once so the app works on any screen.\n\n" +
-            "5. When the opponent's nick is visible in a match, tap SEARCH. In a couple of seconds you will see their last played deck: cards, their cost and the average elixir. You can drag the window by the top strip, a tap on it collapses the window.\n\n" +
+            "5. When the opponent's nick is visible in a match, tap SEARCH. In a couple of seconds you will see their last played deck: cards, their cost and the average elixir. You can drag the window by the top strip, a tap on it collapses the window into a logo icon and a tap on the icon restores it. Size, opacity, theme and color of the window can be changed in the main menu.\n\n" +
             "Accuracy\n" +
             "If the opponent has a clan and the nick is read clearly, the deck is found in about 95% of cases.\n\n" +
             "When it may fail\n" +
@@ -103,7 +113,7 @@ object Lang {
             "• the token is wrong or the key has a different IP;\n" +
             "• royaleapi.com asks for a check: a “Verify” button will appear in the window, pass it once.\n\n" +
             "Important: the deck from the player's last played battle is shown. If they changed the deck recently, it may differ from the current one.\n\n" +
-            "If the nick is read incorrectly, tap the frame icon in the window and select the area again."
+            "If the nick is read incorrectly, tap the frame icon in the window and select the area again.\n\nStatistics: the app anonymously sends a random installation ID and the number of searches and found decks. Nicks, clans and game data are not sent."
         ),
 
         // ---------- оверлей и служба ----------

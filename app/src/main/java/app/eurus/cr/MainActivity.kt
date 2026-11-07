@@ -28,6 +28,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 
@@ -77,6 +78,9 @@ class MainActivity : Activity() {
             false
         }
     }
+
+    /** Скачивание обновления: из бота (если он указан в Config), иначе из канала. */
+    private fun updateUrl(): String = if (Config.BOT.isNotBlank()) "https://t.me/${Config.BOT}?start=download" else Config.CHANNEL_URL
 
     private fun button(t: String, primary: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
         text = t.uppercase(); gravity = Gravity.CENTER; textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
@@ -169,7 +173,7 @@ class MainActivity : Activity() {
         updText = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f }
         updCard.addView(heading(Lang.t("upd_title")))
         updCard.addView(updText)
-        updCard.addView(button(Lang.t("upd_btn"), true) { openUrl(Config.CHANNEL_URL) })
+        updCard.addView(button(Lang.t("upd_btn"), true) { openUrl(updateUrl()) })
         col.addView(updCard)
 
         // подписка
@@ -250,6 +254,57 @@ class MainActivity : Activity() {
             cc.addView(button(Lang.t("btn_clear"), false) { crash.delete(); recreate() })
             col.addView(cc)
         }
+
+        // окно оверлея: прозрачность, размер, тема, цвет (применяется сразу, служба слушает настройки)
+        val ovCard = card()
+        ovCard.addView(heading(Lang.t("ov_title")))
+        ovCard.addView(note(Lang.t("ov_note")))
+        fun slider(labelKey: String, key: String, lo: Int, hi: Int, def: Int) {
+            val cur = prefs.getInt(key, def).coerceIn(lo, hi)
+            val lbl = TextView(this).apply {
+                setTextColor(Color.parseColor("#B8C7E6")); textSize = 13f; setPadding(0, dp(10), 0, 0); text = Lang.t(labelKey, cur)
+            }
+            val sb = SeekBar(this).apply {
+                this.max = hi - lo; progress = cur - lo
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                        lbl.text = Lang.t(labelKey, p + lo)
+                        if (fromUser) prefs.edit().putInt(key, p + lo).apply()
+                    }
+                    override fun onStartTrackingTouch(s: SeekBar?) {}
+                    override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
+            }
+            ovCard.addView(lbl); ovCard.addView(sb)
+        }
+        slider("ov_alpha", "o_alpha", 40, 100, 100)
+        slider("ov_size", "o_scale", 70, 140, 100)
+        ovCard.addView(TextView(this).apply {
+            text = Lang.t("ov_theme"); setTextColor(Color.parseColor("#B8C7E6")); textSize = 13f; setPadding(0, dp(12), 0, dp(4))
+        })
+        val curTheme = prefs.getString("o_theme", "dark")
+        ovCard.addView(button(Lang.t("ov_dark"), curTheme != "light") { prefs.edit().putString("o_theme", "dark").apply(); recreate() })
+        ovCard.addView(button(Lang.t("ov_light"), curTheme == "light") { prefs.edit().putString("o_theme", "light").apply(); recreate() })
+        ovCard.addView(TextView(this).apply {
+            text = Lang.t("ov_color"); setTextColor(Color.parseColor("#B8C7E6")); textSize = 13f; setPadding(0, dp(12), 0, dp(6))
+        })
+        val curColor = (prefs.getString("o_color", "#00F0FF") ?: "#00F0FF").uppercase()
+        val swRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (hex in listOf("#00F0FF", "#3B82F6", "#A855F7", "#EC4899", "#EF4444", "#F59E0B", "#FACC15", "#22C55E")) {
+            swRow.addView(View(this).apply {
+                val sel = hex == curColor
+                background = shape(Color.parseColor(hex), 20, if (sel) Color.WHITE else Color.TRANSPARENT, 3)
+                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(5) }
+                setOnClickListener { prefs.edit().putString("o_color", hex).apply(); recreate() }
+            })
+        }
+        ovCard.addView(swRow)
+        ovCard.addView(button(Lang.t("ov_reset"), false) {
+            prefs.edit().remove("o_alpha").remove("o_scale").remove("o_theme").remove("o_color")
+                .remove("ox").remove("oy").remove("o_collapsed").apply()
+            recreate()
+        })
+        col.addView(ovCard)
 
         // диагностика: видна только после секретного жеста (7 нажатий на строку «Версия»)
         val dbgCard = card()
@@ -347,7 +402,7 @@ class MainActivity : Activity() {
         prefs.edit().putString("token", token.text.toString().filter { !it.isWhitespace() }).apply()
         if (Access.updateRequired(this)) {
             toast(Lang.t("toast_update"))
-            openUrl(Config.CHANNEL_URL)
+            openUrl(updateUrl())
             return
         }
         if (!Access.isSubscribed(this)) {

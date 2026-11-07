@@ -28,6 +28,7 @@ import android.view.WindowManager
 import android.webkit.WebView
 import android.widget.LinearLayout
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -65,8 +66,21 @@ class CaptureService : Service() {
     @Volatile private var cfSkipUntil = 0L
     private var verifyView: View? = null
     private var verifyWeb: WebView? = null
-    private val langListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "lang") main.post { web?.evaluateJavascript("setLang('" + Lang.cur() + "')", null) }
+    private val langListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
+        when (key) {
+            "lang" -> main.post { web?.evaluateJavascript("setLang('" + Lang.cur() + "')", null) }
+            "o_alpha", "o_scale", "o_theme", "o_color" -> main.post { applyStyle() }
+            "o_collapsed" -> main.post { applyCollapsed(sp.getBoolean("o_collapsed", false)) }
+            "ox", "oy" -> main.post {
+                val lp = ovLp
+                if (lp != null) {
+                    val d = resources.displayMetrics.density
+                    lp.x = sp.getInt("ox", (8 * d).toInt()); lp.y = sp.getInt("oy", (150 * d).toInt())
+                    applyStyle()
+                }
+            }
+            else -> {}
+        }
     }
 
     override fun onBind(i: Intent?): IBinder? = null
@@ -109,19 +123,68 @@ class CaptureService : Service() {
         else startForeground(1, n)
     }
 
+    // ---------- окно оверлея: размер, прозрачность, тема, цвет, значок в свёрнутом виде ----------
+    private var ovLp: WindowManager.LayoutParams? = null
+    private var ovHandle: View? = null
+    private var ovMini: ImageView? = null
+    private var ovCollapsed = false
+
+    private fun ovPrefs() = getSharedPreferences("eurus", MODE_PRIVATE)
+    private fun ovScale() = ovPrefs().getInt("o_scale", 100).coerceIn(70, 140) / 100f
+    private fun ovAlpha() = ovPrefs().getInt("o_alpha", 100).coerceIn(40, 100) / 100f
+    private fun ovAccent(): Int = try { Color.parseColor(ovPrefs().getString("o_color", "#00F0FF")) } catch (_: Exception) { 0xFF00F0FF.toInt() }
+    private fun styleJson(): String = JSONObject()
+        .put("theme", ovPrefs().getString("o_theme", "dark"))
+        .put("accent", String.format("#%06X", ovAccent() and 0xFFFFFF))
+        .put("scale", ovScale().toDouble()).toString()
+
+    /** Применяет настройки окна (размер, прозрачность, цвет) без записи в настройки. */
+    private fun applyStyle() {
+        val lp = ovLp ?: return
+        val col = root ?: return
+        val dm = resources.displayMetrics
+        val sc = ovScale()
+        val acc = ovAccent()
+        val miniPx = (44 * dm.density * sc).toInt()
+        lp.alpha = ovAlpha()
+        ovMini?.layoutParams = LinearLayout.LayoutParams(miniPx, miniPx)
+        (ovMini?.background as? GradientDrawable)?.setStroke((2 * dm.density).toInt(), acc)
+        ovHandle?.setBackgroundColor((acc and 0xFFFFFF) or 0x66000000)
+        if (ovCollapsed) { lp.width = miniPx; lp.height = WindowManager.LayoutParams.WRAP_CONTENT }
+        else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (244 * dm.density * sc).toInt() }
+        val h = if (ovCollapsed) miniPx else lp.height
+        lp.x = lp.x.coerceIn(0, maxOf(0, dm.widthPixels - lp.width))
+        lp.y = lp.y.coerceIn(0, maxOf(0, dm.heightPixels - h))
+        web?.evaluateJavascript("setStyle(" + styleJson() + ")", null)
+        try { wm.updateViewLayout(col, lp) } catch (_: Exception) {}
+    }
+
+    private fun applyCollapsed(c: Boolean) {
+        ovCollapsed = c
+        ovHandle?.visibility = if (c) View.GONE else View.VISIBLE
+        web?.visibility = if (c) View.GONE else View.VISIBLE
+        ovMini?.visibility = if (c) View.VISIBLE else View.GONE
+        applyStyle()
+    }
+
+    private fun setCollapsed(c: Boolean) {
+        ovPrefs().edit().putBoolean("o_collapsed", c).apply()
+        applyCollapsed(c)
+    }
+
     private fun showOverlay() {
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val d = resources.displayMetrics.density
         fun dp(x: Int) = (x * d).toInt()
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         val handle = View(this).apply {
-            setBackgroundColor(0x6600F0FF)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(14))
         }
+        ovHandle = handle
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
-            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun verify() { showVerify() } }, "Android")
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun style(): String = styleJson(); @android.webkit.JavascriptInterface fun verify() { showVerify() } }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             val html = assets.open("overlay.html").bufferedReader().readText()
             loadDataWithBaseURL("https://eurus.local/", html, "text/html", "utf-8", null)
@@ -137,30 +200,45 @@ class CaptureService : Service() {
             }
         }
         searchWeb = sw
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(sw) }
-        val full = dp(228)
+        // значок свёрнутого окна: логотип приложения в круге с рамкой цвета оверлея
+        val mini = ImageView(this).apply {
+            setImageResource(R.drawable.logo)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFF0A1226.toInt()) }
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            clipToOutline = true
+            visibility = View.GONE
+        }
+        ovMini = mini
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(sw); addView(mini) }
         val lp = WindowManager.LayoutParams(
-            dp(220), full, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            dp(220), dp(244), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = prefs.getInt("ox", dp(8)); y = prefs.getInt("oy", dp(150)) }
-        var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false; var collapsed = false
-        handle.setOnTouchListener { _, e ->
-            when (e.action) {
-                MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y; moved = false }
-                MotionEvent.ACTION_MOVE -> {
-                    if (Math.abs(e.rawX - sx) > 12 || Math.abs(e.rawY - sy) > 12) moved = true
-                    if (moved) { lp.x = ox + (e.rawX - sx).toInt(); lp.y = oy + (e.rawY - sy).toInt(); wm.updateViewLayout(col, lp) }
+        ovLp = lp
+        // перетаскивание за полоску или значок; короткое нажатие сворачивает / разворачивает; положение запоминается
+        fun drag(v: View, onTap: () -> Unit) {
+            var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
+            v.setOnTouchListener { _, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y; moved = false }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (Math.abs(e.rawX - sx) > 12 || Math.abs(e.rawY - sy) > 12) moved = true
+                        if (moved) { lp.x = ox + (e.rawX - sx).toInt(); lp.y = oy + (e.rawY - sy).toInt(); wm.updateViewLayout(col, lp) }
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (moved) prefs.edit().putInt("ox", lp.x).putInt("oy", lp.y).apply() else onTap()
+                    }
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (moved) prefs.edit().putInt("ox", lp.x).putInt("oy", lp.y).apply()
-                    else { collapsed = !collapsed; lp.height = if (collapsed) dp(14) else full; wm.updateViewLayout(col, lp) }
-                }
+                true
             }
-            true
         }
+        drag(handle) { setCollapsed(true) }
+        drag(mini) { setCollapsed(false) }
         root = col
         wm.addView(col, lp)
+        applyCollapsed(prefs.getBoolean("o_collapsed", false))
     }
 
     private fun startCapture(code: Int, data: Intent) {
@@ -322,6 +400,7 @@ class CaptureService : Service() {
             val t1 = System.currentTimeMillis()
             val deck = api!!.deck(tag)
             val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
+            if (deck != null) Stats.report(this, 0, 1)
             push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
             else JSONObject().put("status", "error").put("msg", Lang.t("err_nobattles")))
         } catch (e: Exception) {
@@ -571,6 +650,7 @@ class CaptureService : Service() {
             }
             val times = JSONObject().put("ocr", tOcr).put("find", System.currentTimeMillis() - t1)
             if (dbgOn) writeDebug(dbg, nicks, clans, clanTag, noClan, out, tOcr, System.currentTimeMillis() - t1)
+            Stats.report(this, 1, if (out.deck != null) 1 else 0)
             when {
                 out.deck != null -> push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times))
                 out.choices.isNotEmpty() -> {

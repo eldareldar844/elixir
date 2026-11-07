@@ -181,7 +181,22 @@ class ApiClient(private val token: String) {
         return null
     }
 
+    // Кубки, лига Path of Legends (10 = Абсолютный чемпион: тогда показываем медали) и процент побед игрока
+    private fun parseStats(body: String?): JSONObject? {
+        if (body == null) return null
+        val o = JSONObject(body)
+        val pol = o.optJSONObject("currentPathOfLegendSeasonResult")
+        val league = pol?.optInt("leagueNumber", 0) ?: 0
+        val w = o.optInt("wins", -1); val l = o.optInt("losses", -1)
+        return JSONObject()
+            .put("trophies", o.optInt("trophies", -1))
+            .put("league", league)
+            .put("medals", if (league >= 10) (pol?.optInt("trophies", -1) ?: -1) else -1)
+            .put("wr", if (w >= 0 && l >= 0 && w + l > 0) Math.round(w * 100.0 / (w + l)).toInt() else -1)
+    }
+
     private fun lastDeck(tag: String): JSONObject? {
+        val pf = pool.submit(Callable<String?> { try { getOrNull("/players/${enc(tag)}") } catch (_: Exception) { null } })
         val log = JSONArray(get("/players/${enc(tag)}/battlelog"))
         if (log.length() == 0) return null
         val b = log.getJSONObject(0)
@@ -201,7 +216,9 @@ class ApiClient(private val token: String) {
         }
         val towers = JSONArray()
         me.optJSONArray("supportCards")?.let { for (i in 0 until it.length()) towers.put(it.getJSONObject(i).getString("name")) }
+        val stats = try { parseStats(pf.get(8, TimeUnit.SECONDS)) } catch (_: Exception) { null }
         return JSONObject().put("player", me.optString("name")).put("clan", me.optJSONObject("clan")?.optString("name") ?: "")
+            .put("stats", stats ?: JSONObject.NULL)
             .put("mode", b.optJSONObject("gameMode")?.optString("name") ?: "")
             .put("avg", if (n > 0) Math.round(sum * 10.0 / n) / 10.0 else JSONObject.NULL)
             .put("cards", cards).put("towers", towers)
