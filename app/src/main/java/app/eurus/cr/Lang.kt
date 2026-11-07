@@ -94,7 +94,7 @@ object Lang {
             "• аккаунт совсем новый и ещё не попал в базу;\n" +
             "• нет интернета или соединение медленное;\n" +
             "• токен введён неверно или у ключа указан другой IP;\n" +
-            "• сайт royaleapi.com просит проверку: в окне появится кнопка «Пройти проверку», пройди её один раз.\n\n" +
+            "• сайт royaleapi.com просит проверку на робота: тогда он пропускается и игрок показывается как не найденный.\n\n" +
             "Важно: показывается колода из последнего сыгранного боя игрока. Если он недавно сменил колоду, она может отличаться от текущей.\n\n" +
             "Если ник читается неверно, нажми значок рамки в окне и выдели область заново.\n\nСтатистика: приложение анонимно отправляет случайный номер установки и число поисков и найденных колод. Ники, кланы и данные игры не отправляются."
             to
@@ -111,7 +111,7 @@ object Lang {
             "• the account is brand new and not in the database yet;\n" +
             "• there is no internet or the connection is slow;\n" +
             "• the token is wrong or the key has a different IP;\n" +
-            "• royaleapi.com asks for a check: a “Verify” button will appear in the window, pass it once.\n\n" +
+            "• royaleapi.com asks for a robot check: the site is then skipped and the player is shown as not found.\n\n" +
             "Important: the deck from the player's last played battle is shown. If they changed the deck recently, it may differ from the current one.\n\n" +
             "If the nick is read incorrectly, tap the frame icon in the window and select the area again.\n\nStatistics: the app anonymously sends a random installation ID and the number of searches and found decks. Nicks, clans and game data are not sent."
         ),

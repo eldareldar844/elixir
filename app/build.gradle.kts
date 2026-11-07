@@ -11,10 +11,10 @@ android {
         targetSdk = 34
         // номер версии = номер сборки в GitHub Actions (его же указывают в боте: /release НОМЕР)
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionCode = maxOf(run, 22)
-        versionName = "1.22"
-        // только телефоны (32- и 64-битные ARM): без копий библиотек для x86 APK заметно меньше
-        ndk { abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a")) }
+        versionCode = maxOf(run, 23)
+        versionName = "1.23"
+        // телефоны (ARM) и эмуляторы Android (x86, x86_64: BlueStacks, LDPlayer, Android Studio и др.)
+        ndk { abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")) }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -42,4 +42,5 @@ dependencies {
     implementation("com.google.mlkit:text-recognition-korean:16.0.0")
     implementation("com.google.mlkit:text-recognition-devanagari:16.0.0")
     implementation("cz.adaptech.tesseract4android:tesseract4android:4.7.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.19.2")
 }

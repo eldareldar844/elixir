@@ -62,10 +62,7 @@ class CaptureService : Service() {
     private var stable = 0
     private var emptyTicks = 0
     private var doneKey: String? = null
-    @Volatile private var cfNeeded = false
     @Volatile private var cfSkipUntil = 0L
-    private var verifyView: View? = null
-    private var verifyWeb: WebView? = null
     private val langListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
         when (key) {
             "lang" -> main.post { web?.evaluateJavascript("setLang('" + Lang.cur() + "')", null) }
@@ -126,7 +123,7 @@ class CaptureService : Service() {
     // ---------- окно оверлея: размер, прозрачность, тема, цвет, значок в свёрнутом виде ----------
     private var ovLp: WindowManager.LayoutParams? = null
     private var ovHandle: View? = null
-    private var ovMini: ImageView? = null
+    private var ovMini: MiniLogo? = null
     private var ovCollapsed = false
 
     private fun ovPrefs() = getSharedPreferences("eurus", MODE_PRIVATE)
@@ -148,7 +145,7 @@ class CaptureService : Service() {
         val miniPx = (44 * dm.density * sc).toInt()
         lp.alpha = ovAlpha()
         ovMini?.layoutParams = LinearLayout.LayoutParams(miniPx, miniPx)
-        (ovMini?.background as? GradientDrawable)?.setStroke((2 * dm.density).toInt(), acc)
+        ovMini?.setRing(acc, 2.5f * dm.density)
         ovHandle?.setBackgroundColor((acc and 0xFFFFFF) or 0x66000000)
         if (ovCollapsed) { lp.width = miniPx; lp.height = WindowManager.LayoutParams.WRAP_CONTENT }
         else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (244 * dm.density * sc).toInt() }
@@ -184,13 +181,14 @@ class CaptureService : Service() {
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
-            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun style(): String = styleJson(); @android.webkit.JavascriptInterface fun verify() { showVerify() } }, "Android")
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun style(): String = styleJson() }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             val html = assets.open("overlay.html").bufferedReader().readText()
             loadDataWithBaseURL("https://eurus.local/", html, "text/html", "utf-8", null)
         }
         web = w
         val sw = WebView(this).apply {
+            alpha = 0.01f
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             addJavascriptInterface(object { @android.webkit.JavascriptInterface fun done(j: String) { extraBox.offer(j) } }, "EB")
@@ -200,15 +198,8 @@ class CaptureService : Service() {
             }
         }
         searchWeb = sw
-        // значок свёрнутого окна: логотип приложения в круге с рамкой цвета оверлея
-        val mini = ImageView(this).apply {
-            setImageResource(R.drawable.logo)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFF0A1226.toInt()) }
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-            clipToOutline = true
-            visibility = View.GONE
-        }
+        // значок свёрнутого окна: логотип в круге, кольцо одного цвета (цвет оверлея)
+        val mini = MiniLogo(this).apply { visibility = View.GONE }
         ovMini = mini
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(sw); addView(mini) }
         val lp = WindowManager.LayoutParams(
@@ -275,7 +266,6 @@ class CaptureService : Service() {
         val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
         main.post { searchWeb?.loadUrl(url) }
         val end = System.currentTimeMillis() + 18_000
-        var sawCf = false
         while (System.currentTimeMillis() < end) {
             Thread.sleep(500)
             if (searchLoaded == null) continue
@@ -284,10 +274,12 @@ class CaptureService : Service() {
             val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
             val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (e: Exception) { continue }
             val q = try { android.net.Uri.parse(o.optString("href")).getQueryParameter("q") } catch (e: Exception) { null }
-            if (o.optBoolean("cf")) sawCf = true
-            if (o.optBoolean("ok") && q == nick) { cfNeeded = false; return o.optString("txt") }
+            if (o.optBoolean("cf")) {          // сайт просит проверку: окно не показываем, ждать не будем
+                cfSkipUntil = System.currentTimeMillis() + 120_000
+                return null
+            }
+            if (o.optBoolean("ok") && q == nick) return o.optString("txt")
         }
-        if (sawCf) { cfNeeded = true; cfSkipUntil = System.currentTimeMillis() + 90_000 }
         return null
     }
 
@@ -298,8 +290,8 @@ class CaptureService : Service() {
     // confident(игроки): как только в любом ответе есть уверенное совпадение, остальные ответы не ждём.
     private fun siteSearch(queries: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
         if (queries.isEmpty()) return null
-        if (System.currentTimeMillis() < cfSkipUntil) return ApiClient.SiteOut(emptyList(), "", cf = true) // проверка не пройдена: не ждём впустую
-        val firstText = fetchSearchText(queries[0]) ?: return if (cfNeeded) ApiClient.SiteOut(emptyList(), "", cf = true) else null
+        if (System.currentTimeMillis() < cfSkipUntil) return null // сайт просил проверку: не ждём впустую
+        val firstText = fetchSearchText(queries[0]) ?: return null
         val firstPlayers = ApiClient.parseSearchText(firstText)
         if (firstPlayers.isNotEmpty() && confident(firstPlayers))
             return ApiClient.SiteOut(firstPlayers, Lang.t("s_fast", firstPlayers.size))
@@ -350,46 +342,6 @@ class CaptureService : Service() {
             note = Lang.t("s_n", players.size, answered, queries.size) + (if (early) Lang.t("s_early") else "")
         }
         return ApiClient.SiteOut(players.values.toList(), note)
-    }
-
-    // Окно ручной проверки сайта (Cloudflare): показывается по кнопке «Пройти проверку», куки общие со скрытым окном поиска
-    private fun showVerify() {
-        main.post {
-            if (verifyView != null) return@post
-            val dm = resources.displayMetrics
-            fun dp(x: Int) = (x * dm.density).toInt()
-            val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(0xF0050A1F.toInt()) }
-            box.addView(TextView(this).apply {
-                text = Lang.t("verify_title"); setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(12), dp(10), dp(12), dp(8))
-            })
-            val vw = WebView(this).apply {
-                settings.javaScriptEnabled = true; settings.domStorageEnabled = true
-                webViewClient = WebViewClient()
-                loadUrl("https://royaleapi.com/player/search/results?q=eurus")
-            }
-            verifyWeb = vw
-            box.addView(vw, LinearLayout.LayoutParams(-1, dp(300)))
-            val done = Button(this).apply { text = Lang.t("verify_done") }
-            box.addView(done)
-            val lp = WindowManager.LayoutParams(
-                minOf(dm.widthPixels, dp(360)), WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT
-            ).apply { gravity = Gravity.CENTER }
-            done.setOnClickListener {
-                closeVerify()
-                cfNeeded = false; cfSkipUntil = 0L; searchLoaded = null
-                push(JSONObject().put("status", "hint").put("msg", Lang.t("verify_ok")))
-            }
-            verifyView = box
-            wm.addView(box, lp)
-        }
-    }
-
-    private fun closeVerify() {
-        verifyView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        verifyView = null
-        try { verifyWeb?.destroy() } catch (_: Throwable) {}
-        verifyWeb = null
     }
 
     // Пользователь выбрал игрока из списка вариантов
@@ -702,7 +654,6 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         try { getSharedPreferences("eurus", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(langListener) } catch (_: Throwable) {}
-        closeVerify()
         exec.shutdownNow()
         ioPool.shutdownNow()
         try { ocr.close() } catch (_: Throwable) {}

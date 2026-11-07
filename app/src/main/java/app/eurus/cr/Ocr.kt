@@ -51,10 +51,15 @@ class Ocr(private val dir: File) {
 
     private fun dataFile(lang: String) = File(dir, "tessdata/$lang.traineddata")
 
-    fun tessReady(): Boolean = tessLangs.all { dataFile(it).length() > 100_000 }
+    private val paddle = PaddleRec(File(dir, "paddle"))
+    private fun tessDataReady(): Boolean = tessLangs.all { dataFile(it).length() > 100_000 }
+
+    /** Готов хотя бы один распознаватель кириллицы: Paddle (основной) или Tesseract (запасной, нужен для арабского). */
+    fun tessReady(): Boolean = paddle.ready() || tessDataReady()
 
     /** Скачивает словари Tesseract (около 10 МБ, один раз). Вызывать не из главного потока. */
     fun ensureTessData() {
+        try { paddle.ensureFiles() } catch (_: Throwable) {}
         val http = OkHttpClient.Builder().callTimeout(120, TimeUnit.SECONDS).build()
         for (lang in tessLangs) {
             val f = dataFile(lang)
@@ -104,8 +109,21 @@ class Ocr(private val dir: File) {
     }
 
     /** (текст, уверенность 0..100) или null, если словари ещё не скачаны. Сначала один вариант картинки, остальные только если уверенность низкая или deep. */
-    private fun tess(strip: Bitmap, deep: Boolean): Pair<String, Int>? {
-        if (!tessReady()) return null
+    private fun tess(strip: Bitmap, deep: Boolean, nickLine: Boolean): Pair<String, Int>? {
+        // Paddle читает кириллицу и латиницу заметно лучше Tesseract; Tesseract остаётся запасным (арабский, низкая уверенность)
+        val p = try { paddle.read(strip, nickLine) } catch (_: Throwable) { null }
+        if (p != null && p.second >= 60) return p
+        val t = if (tessDataReady()) tessOnly(strip, deep) else null
+        return when {
+            p == null -> t
+            t == null -> p
+            p.second >= t.second -> p
+            else -> t
+        }
+    }
+
+    private fun tessOnly(strip: Bitmap, deep: Boolean): Pair<String, Int>? {
+        if (!tessDataReady()) return null
         synchronized(this) {
             val a = api ?: TessBaseAPI().also {
                 if (!it.init(dir.absolutePath, tessLangString)) { it.recycle(); return null }
@@ -200,7 +218,7 @@ class Ocr(private val dir: File) {
         var trEarly: Pair<String, Int>? = null
         var trDone = false
         if (!nickLine && tessReady()) {
-            trEarly = try { tess(strip, retry || full) } catch (_: Throwable) { null }
+            trEarly = try { tess(strip, retry || full, false) } catch (_: Throwable) { null }
             trDone = true
         }
         val te = trEarly
@@ -231,7 +249,7 @@ class Ocr(private val dir: File) {
         val koT = txt["ko"].orEmpty(); val dvT = txt["dv"].orEmpty()
 
         // Tesseract нужен, только если латиница не справилась (кириллица и арабский ML Kit не читает)
-        val tr: Pair<String, Int>? = if (trDone) trEarly else if (!latSure || full) { try { tess(strip, retry || full) } catch (_: Throwable) { null } } else null
+        val tr: Pair<String, Int>? = if (trDone) trEarly else if (!latSure || full) { try { tess(strip, retry || full, nickLine) } catch (_: Throwable) { null } } else null
         val tessSure = tr != null && tr.second >= 60 && TextUtil.hasCyrArab(tr.first)
 
         val ordered = ArrayList<String>()
@@ -241,6 +259,8 @@ class Ocr(private val dir: File) {
         // 2) чистая латиница идёт раньше азиатских алфавитов (их распознаватели на латинице любят выдавать мусор)
         if (latOk) ordered.add(lat)
         if (maskOk) ordered.add(maskT)
+        // чтение Paddle (латиница тоже): надёжнее запасных распознавателей, но после чистого результата ML Kit
+        if (tr != null && tr.second >= 60 && TextUtil.isCleanLatin(tr.first) && TextUtil.plausible(tr.first)) ordered.add(tr.first)
         for (x in extra) if (TextUtil.isCleanLatin(x) && TextUtil.plausible(x)) ordered.add(x)
         // 3) азиатские алфавиты (заметная доля букв, без смеси разных алфавитов)
         // японский (есть кана) надёжнее корейского: корейский распознаватель на японском тексте выдаёт хангыль вперемешку с латиницей («b-FO에03습5»)
@@ -278,6 +298,7 @@ class Ocr(private val dir: File) {
     fun close() {
         try { latin.close() } catch (_: Throwable) {}
         for (r in listOf(zh, ja, ko, dv)) try { r.close() } catch (_: Throwable) {}
+        try { paddle.close() } catch (_: Throwable) {}
         synchronized(this) { try { api?.recycle() } catch (_: Throwable) {}; api = null }
     }
 }
