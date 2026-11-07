@@ -98,13 +98,6 @@ async function statsText(env) {
 
 // Ссылка t.me/БОТ?start=download отдаёт только последний загруженный APK (новый файл заменяет старый)
 async function sendApk(env, chat) {
-  // Если задана переменная APK_URL (ссылка на последний релиз GitHub), отдаём её: файл всегда актуальный, загружать вручную не нужно
-  if (env.APK_URL) {
-    const rel0 = await getRelease(env);
-    return say(env, chat, `eurus deck ${rel0.name || ""}`.trim() +
-      "\n\nНажми кнопку, скачай файл, открой его, разреши установку из этого источника и нажми «Установить». Обновляй поверх старой версии.",
-      [{ text: "Скачать APK", url: env.APK_URL }]);
-  }
   const apk = await env.KV.get("apk", "json");
   if (!apk || !apk.file_id) return say(env, chat, `Файл пока не загружен. Загляни в канал ${env.CHANNEL}.`);
   const rel = await getRelease(env);
@@ -134,7 +127,6 @@ async function onMessage(env, m) {
     return say(env, chat, `APK сохранён: ${apk.name} (${(apk.size / 1048576).toFixed(1)} МБ). Прежний файл заменён.\nСсылка для скачивания: https://t.me/${env.BOT_USERNAME}?start=download`);
   }
   if (admin && text.startsWith("/apk")) {
-    if (env.APK_URL) return say(env, chat, `По ссылке скачивания отдаётся: ${env.APK_URL}`);
     const apk = await env.KV.get("apk", "json");
     return say(env, chat, apk ? `Сейчас по ссылке отдаётся: ${apk.name} (${(apk.size / 1048576).toFixed(1)} МБ).` : "APK ещё не загружен: пришли файл .apk сообщением в этот чат.");
   }

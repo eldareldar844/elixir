@@ -13,6 +13,8 @@ android {
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionCode = maxOf(run, 22)
         versionName = "1.22"
+        // только телефоны (32- и 64-битные ARM): без копий библиотек для x86 APK заметно меньше
+        ndk { abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a")) }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
