@@ -25,6 +25,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -45,6 +46,9 @@ import java.util.concurrent.LinkedBlockingQueue
 import android.webkit.WebViewClient
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+// Сколько ждём, пока Cloudflare на royaleapi.com пропустит скрытое окно (проверка обычно идёт 5-10 секунд)
+private const val CF_WAIT_MS = 20_000L
 
 class CaptureService : Service() {
     private lateinit var wm: WindowManager
@@ -68,6 +72,9 @@ class CaptureService : Service() {
     private var emptyTicks = 0
     private var doneKey: String? = null
     @Volatile private var cfSkipUntil = 0L
+    @Volatile private var cfWait = false       // в текущем поиске проверка не прошла за CF_WAIT_MS
+    @Volatile private var warming = false      // идёт прогрев: проверка Cloudflare в фоне
+    @Volatile private var loadGen = 0          // счётчик загрузок страницы поиска (чтобы не усыпить окно, пока оно нужно)
     @Volatile private var cfHit = false        // в текущем поиске сайт просил проверку (или мы его пропустили из-за неё)
     @Volatile private var capForced = false    // пауза зеркала не сработала: держим запись постоянно, как раньше
     @Volatile private var destroyed = false
@@ -106,6 +113,7 @@ class CaptureService : Service() {
         val data = i.getParcelableExtra<Intent>("data")
         if (data == null) { stopSelf(); return START_NOT_STICKY }
         showOverlay()
+        main.postDelayed(warmTick, 15_000) // прогрев не сразу, чтобы не нагружать телефон во время загрузки игры
         startCapture(i.getIntExtra("code", 0), data)
         if (!prefs.getBoolean("calibrated", false)) {
             main.postDelayed({ push(JSONObject().put("status", "hint")
@@ -209,10 +217,19 @@ class CaptureService : Service() {
         web = w
         val sw = WebView(this).apply {
             alpha = 0.01f
+            visibility = View.GONE   // показываем только на время прогрева и поиска
+            setBackgroundColor(0)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            // обычный user-agent браузера без пометки WebView («; wv»): так Cloudflare реже требует проверку
+            try { settings.userAgentString = settings.userAgentString.replace("; wv", "").replace(Regex("Version/\\d+\\.\\d+ "), "") } catch (_: Throwable) {}
+            // cookie сайта (в том числе cf_clearance, пропуск после проверки) принимаем и сохраняем
+            try {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(this, true)
+            } catch (_: Throwable) {}
             addJavascriptInterface(object { @android.webkit.JavascriptInterface fun done(j: String) { extraBox.offer(j) } }, "EB")
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) { if (url != "about:blank") searchLoaded = url }
             }
@@ -221,7 +238,7 @@ class CaptureService : Service() {
         // значок свёрнутого окна: логотип в круге, кольцо одного цвета (цвет оверлея)
         val mini = MiniLogo(this).apply { visibility = View.GONE }
         ovMini = mini
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(sw); addView(mini) }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(mini) }
         val lp = WindowManager.LayoutParams(
             dp(220), dp(244), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -249,6 +266,15 @@ class CaptureService : Service() {
         drag(mini) { setCollapsed(false) }
         root = col
         wm.addView(col, lp)
+        // Окно поиска: размером с обычный экран (с 1 пикселем проверка Cloudflare часто не проходит), почти прозрачное и не ловит нажатия,
+        // поэтому игре не мешает
+        val swLp = WindowManager.LayoutParams(
+            dp(360), dp(640), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.TOP or Gravity.START }
+        try { wm.addView(sw, swLp) } catch (_: Throwable) {}
         applyCollapsed(prefs.getBoolean("o_collapsed", false))
     }
 
@@ -316,8 +342,67 @@ class CaptureService : Service() {
     }
 
     // Скрытое окно поиска: после поиска грузим пустую страницу и усыпляем (сайт с его скриптами не крутится в фоне)
+    // Если проверка не прошла вовремя, даём странице ещё 30 с дойти до конца: пропуск сохранится для следующего поиска.
     private fun sleepSearch() {
-        main.post { try { searchWeb?.loadUrl("about:blank"); searchWeb?.onPause() } catch (_: Throwable) {} }
+        val g = loadGen
+        val delay = if (cfWait) 30_000L else 0L
+        main.postDelayed({
+            if (destroyed || g != loadGen || warming) return@postDelayed // начался новый поиск или прогрев: окно ещё нужно
+            try {
+                searchWeb?.loadUrl("about:blank"); searchWeb?.onPause(); searchWin(false)
+                CookieManager.getInstance().flush()
+            } catch (_: Throwable) {}
+        }, delay)
+    }
+
+    private fun searchWin(show: Boolean) {
+        try { searchWeb?.visibility = if (show) View.VISIBLE else View.GONE } catch (_: Throwable) {}
+    }
+
+    // Есть ли у скрытого окна действующий пропуск Cloudflare (cookie cf_clearance)
+    private fun hasClearance(): Boolean = try {
+        CookieManager.getInstance().getCookie("https://royaleapi.com")?.contains("cf_clearance") == true
+    } catch (_: Throwable) { false }
+
+    // Прогрев: в фоне открываем поиск royaleapi.com и ждём, пока Cloudflare выдаст пропуск. К первому поиску проверка уже пройдена.
+    private fun warmUp() {
+        if (destroyed || warming || busy.get()) return
+        warming = true
+        Thread {
+            try {
+                loadGen++
+                searchLoaded = null
+                val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode("eurus", "UTF-8")
+                main.post { searchWin(true); searchWeb?.onResume(); searchWeb?.loadUrl(url) }
+                val end = System.currentTimeMillis() + CF_WAIT_MS
+                while (!destroyed && System.currentTimeMillis() < end) {
+                    Thread.sleep(500)
+                    if (searchLoaded == null) continue
+                    val box = LinkedBlockingQueue<String>()
+                    main.post { searchWeb?.evaluateJavascript(PAGE_JS) { box.offer(it ?: "") } }
+                    val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
+                    val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (e: Exception) { continue }
+                    if (!o.optBoolean("cf") && o.optBoolean("ok")) {
+                        cfSkipUntil = 0L
+                        try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                        break
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                warming = false
+                if (!busy.get() && !destroyed) sleepSearch()
+            }
+        }.start()
+    }
+
+    // Раз в 5 минут: если пропуска нет (первый запуск или он истёк), а приложение не занято, прогреваем сайт
+    private val warmTick = object : Runnable {
+        override fun run() {
+            if (destroyed) return
+            if (!busy.get() && !warming && !hasClearance()) warmUp()
+            main.postDelayed(this, 5 * 60_000L)
+        }
     }
 
     private fun toBitmap(img: Image): Bitmap {
@@ -334,13 +419,23 @@ class CaptureService : Service() {
         "var ok=n>0||/possible matches|no players|no results/i.test(t)||(!cf&&/Player Search/i.test(t));" +
         "return JSON.stringify({href:location.href,ok:ok,cf:cf,txt:t});})()"
 
-    // Скрытое окно открывает поиск royaleapi.com и отдаёт текст страницы с результатами (до 18 секунд: проверка Cloudflare идёт ~10 с).
+    // Скрытое окно открывает поиск royaleapi.com и отдаёт текст страницы с результатами. Если сайт показал проверку Cloudflare,
+    // ждём до CF_WAIT_MS (она проходит сама за 5-10 секунд), но как только появились результаты, отдаём их сразу.
     // Результатами считается только страница с игроками или фразой «possible matches», проверка Cloudflare на русском тоже не результат.
     private fun fetchSearchText(nick: String): String? {
+        val start = System.currentTimeMillis()
+        // идёт прогрев: страница уже проходит проверку, её не перезагружаем, а ждём
+        while (warming && System.currentTimeMillis() - start < CF_WAIT_MS) Thread.sleep(200)
+        if (System.currentTimeMillis() - start >= CF_WAIT_MS && !hasClearance()) {
+            cfWait = true; cfHit = true; cfSkipUntil = System.currentTimeMillis() + 8_000
+            return null
+        }
         searchLoaded = null
+        loadGen++
         val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
-        main.post { searchWeb?.onResume(); searchWeb?.loadUrl(url) }
-        val end = System.currentTimeMillis() + 18_000
+        main.post { searchWin(true); searchWeb?.onResume(); searchWeb?.loadUrl(url) }
+        val end = maxOf(start + CF_WAIT_MS, System.currentTimeMillis() + 6_000)
+        var sawCf = false
         while (System.currentTimeMillis() < end) {
             Thread.sleep(500)
             if (searchLoaded == null) continue
@@ -349,12 +444,15 @@ class CaptureService : Service() {
             val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
             val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (e: Exception) { continue }
             val q = try { android.net.Uri.parse(o.optString("href")).getQueryParameter("q") } catch (e: Exception) { null }
-            if (o.optBoolean("cf")) {          // сайт просит проверку: окно не показываем, ждать не будем
-                cfSkipUntil = System.currentTimeMillis() + 30_000
-                cfHit = true
-                return null
+            if (o.optBoolean("cf")) { sawCf = true; continue }   // проверка идёт: ждём, она проходит сама
+            if (o.optBoolean("ok") && q == nick) {
+                if (sawCf) { cfSkipUntil = 0L; try { CookieManager.getInstance().flush() } catch (_: Throwable) {} }
+                return o.optString("txt")
             }
-            if (o.optBoolean("ok") && q == nick) return o.optString("txt")
+        }
+        if (sawCf) {                           // проверка не прошла за отведённое время: недолго не пробуем снова
+            cfWait = true; cfHit = true
+            cfSkipUntil = System.currentTimeMillis() + 8_000
         }
         return null
     }
@@ -595,6 +693,7 @@ class CaptureService : Service() {
             }
             push(JSONObject().put("status", "searching").put("nick", "…"))
             cfHit = false
+            cfWait = false
             captureOn()
             val t0 = System.currentTimeMillis()
             val nickLists = ArrayList<List<String>>()
@@ -677,7 +776,7 @@ class CaptureService : Service() {
             val reason = when {
                 out.deck != null -> -1
                 out.choices.isNotEmpty() -> Stats.R_CH
-                cfHit -> Stats.R_CF
+                cfHit -> if (cfWait) Stats.R_CT else Stats.R_CF
                 else -> Stats.R_NF
             }
             Stats.report(this, 1, if (out.deck != null) 1 else 0, reason, script)
@@ -737,6 +836,7 @@ class CaptureService : Service() {
     override fun onDestroy() {
         try { getSharedPreferences("eurus", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(langListener) } catch (_: Throwable) {}
         destroyed = true
+        main.removeCallbacksAndMessages(null)
         try { Stats.flush(applicationContext) } catch (_: Throwable) {}
         exec.shutdownNow()
         ioPool.shutdownNow()
@@ -744,6 +844,7 @@ class CaptureService : Service() {
         vd?.release(); reader?.close(); projection?.stop()
         root?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         calib?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        searchWeb?.let { try { wm.removeView(it) } catch (_: Exception) {}; try { it.destroy() } catch (_: Throwable) {} }
         super.onDestroy()
     }
 }

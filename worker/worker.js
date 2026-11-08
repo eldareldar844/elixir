@@ -46,7 +46,7 @@ const clampN = (v, hi = 10) => Math.min(Math.max(parseInt(v) || 0, 0), hi);
 const clampArr = (v, n) => (Array.isArray(v) ? Array.from({ length: n }, (_, i) => clampN(v[i])) : null);
 
 // Один запрос = пачка счётчиков с телефона (до 10 на каждый счётчик). Старые версии шлют только s и f (до 5).
-// В метаданных ключа (до 1 КБ): d = [поиски, найдено] за 31 сутки; x = причины неудач [проверка сайта, не найден, варианты, ник не прочитан, нет кадра]
+// В метаданных ключа (до 1 КБ): d = [поиски, найдено] за 31 сутки; x = причины неудач [проверка сайта, не найден, варианты, ник не прочитан, нет кадра, проверка не прошла за 20 с]
 // и a = по алфавитам [лат. поиски, лат. найдено, кириллица..., арабский..., азиатские..., прочие...] за 7 суток.
 async function stat(req, env) {
   let b;
@@ -55,7 +55,7 @@ async function stat(req, env) {
   if (!ID_RE.test(id)) return new Response("bad", { status: 400 });
   const s = clampN(b.s);
   const f = clampN(b.f);
-  const x = clampArr(b.x, 5);
+  const x = clampArr(b.x, 6);
   const a = clampArr(b.a, 10);
   const hasX = !!x && x.some((n) => n);
   const hasA = !!a && a.some((n) => n);
@@ -68,7 +68,7 @@ async function stat(req, env) {
   m.a = m.a || {};
   const cur = m.d[today] || [0, 0];
   m.d[today] = [cur[0] + s, cur[1] + f];
-  if (hasX) m.x[today] = (m.x[today] || [0, 0, 0, 0, 0]).map((v, i) => v + x[i]);
+  if (hasX) m.x[today] = Array.from({ length: 6 }, (_, i) => ((m.x[today] || [])[i] || 0) + x[i]);
   if (hasA) m.a[today] = (m.a[today] || new Array(10).fill(0)).map((v, i) => v + a[i]);
   for (const k of Object.keys(m.d)) if (today - Number(k) > 30) delete m.d[k];
   for (const k of Object.keys(m.x)) if (today - Number(k) > 6) delete m.x[k];
@@ -91,7 +91,7 @@ async function statsText(env) {
   const W = [1, 7, 30];
   const act = { 1: 0, 7: 0, 30: 0 }, ss = { 1: 0, 7: 0, 30: 0 }, ff = { 1: 0, 7: 0, 30: 0 };
   const XW = [1, 7];
-  const xs = { 1: [0, 0, 0, 0, 0], 7: [0, 0, 0, 0, 0] };
+  const xs = { 1: [0, 0, 0, 0, 0, 0], 7: [0, 0, 0, 0, 0, 0] };
   const as = { 1: new Array(10).fill(0), 7: new Array(10).fill(0) };
   let users = 0, cursor;
   do {
@@ -119,7 +119,7 @@ async function statsText(env) {
   const tot = (w) => [0, 2, 4, 6, 8].reduce((n, i) => n + as[w][i], 0); // поиски версий 1.24+
   const why = (name, w) => {
     const x = xs[w], t = tot(w);
-    return `${name}: поисков ${t} · сайт просил проверку ${x[0]} (${pct(x[0], t)}) · не найден ${x[1]} (${pct(x[1], t)}) · только варианты ${x[2]} (${pct(x[2], t)}) · ник не прочитан ${x[3]} · нет кадра ${x[4]}`;
+    return `${name}: поисков ${t} · сайт просил проверку ${x[0]} (${pct(x[0], t)}) · проверка не прошла за 20 с ${x[5]} (${pct(x[5], t)}) · не найден ${x[1]} (${pct(x[1], t)}) · только варианты ${x[2]} (${pct(x[2], t)}) · ник не прочитан ${x[3]} · нет кадра ${x[4]}`;
   };
   const names = ["латиница", "кириллица", "арабский", "азиатские", "прочие"];
   const scripts = names.map((n, i) => {

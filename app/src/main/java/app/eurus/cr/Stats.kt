@@ -19,10 +19,11 @@ object Stats {
     const val R_CH = 2      // нашлись только варианты на выбор
     const val R_NN = 3      // ник не прочитан
     const val R_NR = 4      // нет кадра экрана
+    const val R_CT = 5      // сайт просил проверку, и она не прошла за 20 секунд
 
     private const val CHUNK = 10                       // столько же принимает воркер за один запрос
     private const val EVERY_MS = 2L * 3600_000L        // не реже, чем раз в 2 часа (при наличии новых данных)
-    private const val N = 2 + 5 + 10                   // s, f, 5 причин, 5 алфавитов x (поиски, найдено)
+    private const val N = 2 + 6 + 10                   // s, f, 6 причин, 5 алфавитов x (поиски, найдено)
     private val lock = Any()
     @Volatile private var sending = false
     @Volatile private var lastTry = 0L              // не чаще раза в 2 минуты пытаемся отправить, если сеть плохая
@@ -66,8 +67,8 @@ object Stats {
             val e = p.edit()
             fun add(i: Int, d: Int) { if (d != 0) e.putInt(key(i), p.getInt(key(i), 0) + d) }
             add(0, searches); add(1, found)
-            if (reason in 0..4) add(2 + reason, 1)
-            if (script in 0..4) { add(7 + script * 2, searches); add(8 + script * 2, found) }
+            if (reason in 0..5) add(2 + reason, 1)
+            if (script in 0..4) { add(8 + script * 2, searches); add(9 + script * 2, found) }
             e.apply()
             // новые значения сразу видны при чтении из того же объекта настроек
             val now = System.currentTimeMillis()
@@ -117,8 +118,8 @@ object Stats {
 
     private fun send(url: String, id: String, c: IntArray): Boolean {
         return try {
-            val x = (2..6).joinToString(",") { c[it].toString() }
-            val a = (7..16).joinToString(",") { c[it].toString() }
+            val x = (2..7).joinToString(",") { c[it].toString() }
+            val a = (8..17).joinToString(",") { c[it].toString() }
             val body = "{\"d\":\"$id\",\"s\":${c[0]},\"f\":${c[1]},\"x\":[$x],\"a\":[$a]}"
             val con = URL(url).openConnection() as HttpURLConnection
             con.requestMethod = "POST"; con.connectTimeout = 6000; con.readTimeout = 6000; con.doOutput = true

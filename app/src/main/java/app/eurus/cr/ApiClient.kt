@@ -328,8 +328,13 @@ class ApiClient(private val token: String) {
 
         // сайт стартует сразу, параллельно клану (результат ждём, только если клан не нашёл игрока)
         val qs = TextUtil.queryVariants(nicks)
+        // Если у игрока есть клан, сайт стартует с задержкой 1,5 с: чаще всего игрока находит клан, и тогда сайт отменяется, не успев начаться
+        val haveClan = clanTag != null || clan0.isNotEmpty()
         val siteF = if (qs.isEmpty()) null else pool.submit(Callable<SiteOut?> {
-            try { site(qs) { ps -> strictTag(ps, nicks, clan0, noClan) != null } } catch (_: Exception) { null }
+            try {
+                if (haveClan) Thread.sleep(1500)
+                site(qs) { ps -> strictTag(ps, nicks, clan0, noClan) != null }
+            } catch (_: Exception) { null }
         })
 
         // 1) клан -> участники (по тегу, если в строке клана прочитан тег; иначе по названию)
@@ -350,7 +355,7 @@ class ApiClient(private val token: String) {
 
         // 2) сайт: запросы только с начала ника
         if (tag == null) {
-            val out = try { siteF?.get(30, TimeUnit.SECONDS) } catch (_: Exception) { siteF?.cancel(true); null }
+            val out = try { siteF?.get(35, TimeUnit.SECONDS) } catch (_: Exception) { siteF?.cancel(true); null }
             if (out == null || out.cf) {
                 cf = out?.cf == true
                 diag.add(Lang.t(if (cf) "d_cf" else "d_nosite"))

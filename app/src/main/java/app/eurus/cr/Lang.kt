@@ -85,8 +85,8 @@ object Lang {
             "The screen is captured only while searching and paused the rest of the time. If no frame arrives, the app falls back to continuous capture."),
         "vib_on" to ("Вибрация при найденной колоде: ВКЛ" to "Vibrate when a deck is found: ON"),
         "vib_off" to ("Вибрация при найденной колоде: ВЫКЛ" to "Vibrate when a deck is found: OFF"),
-        "site_busy" to ("Сайт поиска временно недоступен (проверка защиты). Прочитано: %s. Попробуй ещё раз через полминуты." to
-            "The search site is temporarily unavailable (bot check). Read: %s. Try again in about 30 seconds."),
+        "site_busy" to ("Сайт поиска временно недоступен (проверка защиты). Прочитано: %s. Попробуй ещё раз через несколько секунд." to
+            "The search site is temporarily unavailable (bot check). Read: %s. Try again in a few seconds."),
         "lang_label" to ("Язык" to "Language"),
         "help_body" to (
             "1. Подпишись на канал @eurusdeck и подтверди подписку на главном экране.\n\n" +
