@@ -6,7 +6,7 @@
 *{box-sizing:border-box;margin:0}
 html,body{background:transparent;height:100%}
 body{font:10px system-ui,sans-serif;color:var(--tx);padding:2px}
-.w{height:100%;background:rgba(var(--bg),var(--bga));backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid rgba(var(--cr),.5);border-radius:10px;padding:5px;box-shadow:0 0 12px rgba(var(--br),.6),inset 0 0 12px rgba(var(--cr),.08);overflow:hidden}
+.w{height:100%;background:rgba(var(--bg),var(--bga));border:1px solid rgba(var(--cr),.5);border-radius:10px;padding:5px;box-shadow:0 0 12px rgba(var(--br),.6),inset 0 0 12px rgba(var(--cr),.08);overflow:hidden}
 .brand{font:800 10px Orbitron,monospace;color:var(--c);text-shadow:0 0 6px var(--c),0 0 16px var(--b);display:flex;justify-content:space-between;align-items:center}
 .tg{display:flex;align-items:center;gap:4px;letter-spacing:0}.tg img{width:16px;height:16px;border-radius:50%;box-shadow:0 0 8px #29b6f6}
 .bt{display:flex;gap:4px;align-items:center}#cfg{color:var(--c);background:rgba(var(--br),.35);border:1px solid var(--c);border-radius:6px;padding:3px 5px;line-height:0;box-shadow:0 0 8px var(--b)}#cfg:active{background:var(--b)}
@@ -19,6 +19,7 @@ body{font:10px system-ui,sans-serif;color:var(--tx);padding:2px}
 .k img{width:100%;display:block}
 .k i{position:absolute;right:2px;bottom:2px;min-width:15px;height:15px;line-height:15px;text-align:center;font:800 9px Orbitron,monospace;font-style:normal;color:#fff;background:#c026d3;border-radius:50%;box-shadow:0 0 6px #c026d3,inset 0 0 3px #f0abfc}
 .k.evo{border-color:#c0f;box-shadow:0 0 8px #c0f}
+.k b{position:absolute;left:2px;top:2px;min-width:14px;height:13px;line-height:13px;padding:0 2px;text-align:center;font:800 8px Orbitron,monospace;color:#fff;background:rgba(0,0,0,.62);border-radius:4px}.k b.mx{color:#ffd84d}
 .f{margin-top:3px;display:flex;justify-content:space-between;color:var(--c);font:600 8px Orbitron}
 .ch{display:block;width:100%;text-align:left;background:rgba(var(--br),.25);border:1px solid rgba(var(--cr),.35);color:var(--tx);border-radius:7px;padding:4px 7px;margin-top:4px;font:600 10px system-ui,sans-serif}.ch:active{background:var(--b)}.ch small{display:block;color:var(--sub2);font-weight:500;font-size:8.5px}
 .dg{margin-top:3px;color:var(--sub);font:500 8px system-ui,sans-serif;line-height:1.25}
@@ -26,7 +27,7 @@ body{font:10px system-ui,sans-serif;color:var(--tx);padding:2px}
 .st{text-align:center;padding:20px 0;color:var(--sub2);animation:p 1.4s infinite}
 @keyframes p{50%{opacity:.4}}
 body.light{--bg:248,250,255;--bga:.95;--tx:#0b1530;--sub:#51618a;--sub2:#3b4b73;--card:255,255,255}
-body.light .w{backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:0 0 10px rgba(0,0,0,.3)}
+body.light .w{box-shadow:0 0 10px rgba(0,0,0,.3)}
 body.light .brand,body.light .who span{text-shadow:none}
 body.light .k i{box-shadow:none}
 </style></head><body><div class="w">
@@ -36,7 +37,7 @@ body.light .k i{box-shadow:none}
 <script>
 const v=document.getElementById('v');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const D={ru:{go:'ПОИСК',idle:'нажми ПОИСК, когда виден ник соперника',srch:'поиск: ',read:'Прочитано: ',him:'Это он?',nc:'без клана',nf:'не найден:',err:'ошибка: ',tr:'чтение ',tf:'поиск ',s:' с',ver:'Пройти проверку',lg:'Лига ',champ:'Абс. чемпион',wr:'WR '},en:{go:'SEARCH',idle:"tap SEARCH when the opponent's nick is visible",srch:'searching: ',read:'Read: ',him:'Is this him?',nc:'no clan',nf:'not found:',err:'error: ',tr:'read ',tf:'search ',s:' s',ver:'Verify',lg:'League ',champ:'Ult. Champion',wr:'WR '}};
+const D={ru:{go:'ПОИСК',idle:'нажми ПОИСК, когда виден ник соперника',srch:'поиск: ',read:'Прочитано: ',him:'Это он?',nc:'без клана',nf:'не найден:',err:'ошибка: ',tr:'чтение ',tf:'поиск ',s:' с',lg:'Лига ',champ:'Абс. чемпион',wr:'WR '},en:{go:'SEARCH',idle:"tap SEARCH when the opponent's nick is visible",srch:'searching: ',read:'Read: ',him:'Is this him?',nc:'no clan',nf:'not found:',err:'error: ',tr:'read ',tf:'search ',s:' s',lg:'League ',champ:'Ult. Champion',wr:'WR '}};
 let L=D.ru;
 function setLang(l){L=D[l]||D.ru;document.getElementById('go').textContent=L.go;const i=document.getElementById('idle');if(i)i.textContent=L.idle}
 function setStyle(o){
@@ -57,19 +58,18 @@ function pl(d){
  else{if(s.trophies>=0)p.push('🏆'+s.trophies);if(s.league>0)p.push(L.lg+s.league)}
  if(s.wr>=0)p.push(L.wr+s.wr+'%');
  return p.length?'<div class="pl">'+esc(p.join(' · '))+'</div>':''}
-function vf(s){return s.cf?'<button class="ch" onclick="Android.verify()">'+esc(L.ver)+'</button>':''}
 function tmr(s){return s.t?'<div class="tm">'+(s.t.ocr?L.tr+(s.t.ocr/1000).toFixed(1)+L.s+' · ':'')+L.tf+(s.t.find/1000).toFixed(1)+L.s+'</div>':''}
 function dgx(s){return s.diag?'<div class="dg">'+esc(s.diag)+'</div>':''}
 function render(s){
  if(s.status==='hint'){v.innerHTML='<div class="st" style="animation:none">'+esc(s.msg)+'</div>';return}
  if(s.status==='searching'){v.innerHTML='<div class="st">'+L.srch+esc(s.nick)+'…</div>';return}
- if(s.status==='choose'){v.innerHTML='<div class="dg" style="margin:4px 0 0">'+L.read+esc(s.nick)+'. '+L.him+'</div>'+(s.choices||[]).map(c=>'<button class="ch" onclick="Android.pick(\''+esc(c.t)+'\')">'+esc(c.n||'—')+'<small>'+esc(c.c||L.nc)+' · '+esc(c.t)+'</small></button>').join('')+dgx(s)+vf(s)+tmr(s);return}
- if(s.status==='notfound'){v.innerHTML='<div class="st">'+L.nf+'<br>'+esc(s.nick)+(s.noClan?' · '+L.nc:(s.clan?' / '+esc(s.clan):''))+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+dgx(s)+vf(s)+tmr(s)+'</div>';return}
- if(s.status==='error'){v.innerHTML='<div class="st">'+L.err+esc(s.msg)+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+vf(s)+'</div>';return}
+ if(s.status==='choose'){v.innerHTML='<div class="dg" style="margin:4px 0 0">'+L.read+esc(s.nick)+'. '+L.him+'</div>'+(s.choices||[]).map(c=>'<button class="ch" onclick="Android.pick(\''+esc(c.t)+'\')">'+esc(c.n||'—')+'<small>'+esc(c.c||L.nc)+' · '+esc(c.t)+'</small></button>').join('')+dgx(s)+tmr(s);return}
+ if(s.status==='notfound'){v.innerHTML='<div class="st">'+L.nf+'<br>'+esc(s.nick)+(s.noClan?' · '+L.nc:(s.clan?' / '+esc(s.clan):''))+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+dgx(s)+tmr(s)+'</div>';return}
+ if(s.status==='error'){v.innerHTML='<div class="st">'+L.err+esc(s.msg)+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+'</div>';return}
  if(s.status!=='ok'||!s.deck)return;
  const d=s.deck;
  v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+'</div>'+pl(d)+'<div class="g">'+
- d.cards.map(c=>'<div class="k'+(c.evo?' evo':'')+'"><img src="'+esc(c.icon)+'" alt="">'+(c.cost?'<i>'+esc(c.cost)+'</i>':'')+'</div>').join('')+
+ d.cards.map(c=>'<div class="k'+(c.evo?' evo':'')+'"><img src="'+esc(c.icon)+'" alt="">'+(c.cost?'<i>'+esc(c.cost)+'</i>':'')+(c.lvl>0?'<b'+(c.lvl>=16?' class="mx"':'')+'>'+esc(c.lvl)+'</b>':'')+'</div>').join('')+
  '</div><div class="f"><span>AVG ⚡ '+esc(d.avg)+'</span><span>'+esc((d.towers||[]).join(' / '))+'</span></div>'+tmr(s);
 }
 try{setLang(Android.lang())}catch(e){}

@@ -79,6 +79,14 @@ object Lang {
         "ov_light" to ("Светлая" to "Light"),
         "ov_color" to ("Цвет" to "Color"),
         "ov_reset" to ("Сбросить окно" to "Reset window"),
+        "pw_on" to ("Экономия батареи: ВКЛ" to "Battery saver: ON"),
+        "pw_off" to ("Экономия батареи: ВЫКЛ" to "Battery saver: OFF"),
+        "pw_note" to ("Экран снимается только во время поиска, остальное время запись приостановлена. Если кадр не приходит, приложение само вернётся к постоянной записи." to
+            "The screen is captured only while searching and paused the rest of the time. If no frame arrives, the app falls back to continuous capture."),
+        "vib_on" to ("Вибрация при найденной колоде: ВКЛ" to "Vibrate when a deck is found: ON"),
+        "vib_off" to ("Вибрация при найденной колоде: ВЫКЛ" to "Vibrate when a deck is found: OFF"),
+        "site_busy" to ("Сайт поиска временно недоступен (проверка защиты). Прочитано: %s. Попробуй ещё раз через полминуты." to
+            "The search site is temporarily unavailable (bot check). Read: %s. Try again in about 30 seconds."),
         "lang_label" to ("Язык" to "Language"),
         "help_body" to (
             "1. Подпишись на канал @eurusdeck и подтверди подписку на главном экране.\n\n" +

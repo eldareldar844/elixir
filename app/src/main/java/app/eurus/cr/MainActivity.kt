@@ -299,6 +299,19 @@ class MainActivity : Activity() {
             })
         }
         ovCard.addView(swRow)
+        // экономия батареи (снимать экран только во время поиска) и вибрация при найденной колоде
+        fun toggle(key: String, def: Boolean, onKey: String, offKey: String) {
+            val b = button(Lang.t(if (prefs.getBoolean(key, def)) onKey else offKey), false) {}
+            b.setOnClickListener {
+                val now = !prefs.getBoolean(key, def)
+                prefs.edit().putBoolean(key, now).apply()
+                b.text = Lang.t(if (now) onKey else offKey).uppercase()
+            }
+            ovCard.addView(b)
+        }
+        ovCard.addView(note(Lang.t("pw_note")).apply { setPadding(0, dp(14), 0, 0) })
+        toggle("save_power", true, "pw_on", "pw_off")
+        toggle("vibrate", true, "vib_on", "vib_off")
         ovCard.addView(button(Lang.t("ov_reset"), false) {
             prefs.edit().remove("o_alpha").remove("o_scale").remove("o_theme").remove("o_color")
                 .remove("ox").remove("oy").remove("o_collapsed").apply()

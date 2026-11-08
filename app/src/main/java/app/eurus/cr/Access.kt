@@ -49,6 +49,7 @@ object Access {
     fun refresh(ctx: Context, done: () -> Unit) {
         if (!required()) { done(); return }
         val app = ctx.applicationContext
+        Stats.flush(app)
         Thread {
             try {
                 val u = URL(Config.SUB_API.trimEnd('/') + "/check?d=" + deviceId(app) + "&v=" + versionCode(app))

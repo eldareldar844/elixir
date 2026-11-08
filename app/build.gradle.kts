@@ -11,8 +11,8 @@ android {
         targetSdk = 34
         // номер версии = номер сборки в GitHub Actions (его же указывают в боте: /release НОМЕР)
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
-        versionCode = maxOf(run, 23)
-        versionName = "1.23"
+        versionCode = maxOf(run, 24)
+        versionName = "1.24"
         // телефоны (ARM) и эмуляторы Android (x86, x86_64: BlueStacks, LDPlayer, Android Studio и др.)
         ndk { abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")) }
     }

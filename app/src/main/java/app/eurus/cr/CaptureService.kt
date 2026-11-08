@@ -25,7 +25,12 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.widget.LinearLayout
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -63,11 +68,16 @@ class CaptureService : Service() {
     private var emptyTicks = 0
     private var doneKey: String? = null
     @Volatile private var cfSkipUntil = 0L
+    @Volatile private var cfHit = false        // в текущем поиске сайт просил проверку (или мы его пропустили из-за неё)
+    @Volatile private var capForced = false    // пауза зеркала не сработала: держим запись постоянно, как раньше
+    @Volatile private var destroyed = false
+    @Volatile private var lastScript = -1      // алфавит последнего ника (для статистики выбора из списка)
     private val langListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { sp, key ->
         when (key) {
             "lang" -> main.post { web?.evaluateJavascript("setLang('" + Lang.cur() + "')", null) }
             "o_alpha", "o_scale", "o_theme", "o_color" -> main.post { applyStyle() }
             "o_collapsed" -> main.post { applyCollapsed(sp.getBoolean("o_collapsed", false)) }
+            "save_power" -> exec.execute { if (powerSave()) { if (!busy.get()) captureOff() } else captureOn() }
             "ox", "oy" -> main.post {
                 val lp = ovLp
                 if (lp != null) {
@@ -102,6 +112,8 @@ class CaptureService : Service() {
                 .put("msg", Lang.t("hint_first"))) }, 1500)
         }
         Thread { try { ocr.ensureTessData() } catch (_: Throwable) {} }.start() // словари кириллицы/арабского, один раз
+        Thread { try { IconCache.prefetchIfDue(this, { api?.cardIconUrls() ?: emptyList() }, { destroyed }) } catch (_: Throwable) {} }
+            .apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start() // иконки всех карт, раз в неделю и только не на мобильном трафике
         } catch (e: Throwable) {
             try { java.io.File(filesDir, "crash.txt").writeText(android.util.Log.getStackTraceString(e)) } catch (_: Throwable) {}
             stopSelf()
@@ -183,6 +195,14 @@ class CaptureService : Service() {
             settings.javaScriptEnabled = true
             addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun style(): String = styleJson() }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            webViewClient = object : WebViewClient() {
+                // иконки карт отдаём из файлов на телефоне (при первом показе скачиваются и сохраняются)
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val r = request ?: return null
+                    if (r.method != "GET") return null
+                    return IconCache.response(applicationContext, r.url.toString())
+                }
+            }
             val html = assets.open("overlay.html").bufferedReader().readText()
             loadDataWithBaseURL("https://eurus.local/", html, "text/html", "utf-8", null)
         }
@@ -194,7 +214,7 @@ class CaptureService : Service() {
             addJavascriptInterface(object { @android.webkit.JavascriptInterface fun done(j: String) { extraBox.offer(j) } }, "EB")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
             webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) { searchLoaded = url }
+                override fun onPageFinished(view: WebView?, url: String?) { if (url != "about:blank") searchLoaded = url }
             }
         }
         searchWeb = sw
@@ -241,8 +261,63 @@ class CaptureService : Service() {
         @Suppress("DEPRECATION") wm.defaultDisplay.getRealMetrics(dm)
         val r = ImageReader.newInstance(dm.widthPixels, dm.heightPixels, PixelFormat.RGBA_8888, 2)
         reader = r
+        // Экономия батареи: зеркало создаём без поверхности (кадры никуда не копируются) и подключаем её только на время поиска
         vd = proj.createVirtualDisplay("eurus", dm.widthPixels, dm.heightPixels, dm.densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, r.surface, null, null)
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, if (powerSave()) null else r.surface, null, null)
+    }
+
+    private fun powerSave(): Boolean = !capForced && getSharedPreferences("eurus", MODE_PRIVATE).getBoolean("save_power", true)
+
+    // Выбрасывает старые кадры из очереди, чтобы после паузы не прочитать ник прошлого соперника
+    private fun drainReader() {
+        try { var k = 0; while (k++ < 4) { val im = reader?.acquireLatestImage() ?: break; im.close() } } catch (_: Throwable) {}
+    }
+
+    /** Включает копирование кадров экрана (на время поиска). */
+    private fun captureOn() {
+        try { drainReader(); vd?.setSurface(reader?.surface) } catch (_: Throwable) {}
+    }
+
+    /** Ставит копирование кадров на паузу, если включена экономия батареи. */
+    private fun captureOff() {
+        if (!powerSave()) return
+        try { vd?.setSurface(null); drainReader() } catch (_: Throwable) { capForced = true; try { vd?.setSurface(reader?.surface) } catch (_: Throwable) {} }
+    }
+
+    // Следующий кадр экрана. Если после включения зеркала кадр не пришёл, возвращаемся к постоянной записи.
+    private fun acquireImage(): Image? {
+        val ps = powerSave()
+        var img: Image? = null
+        for (k in 0 until (if (ps) 14 else 8)) {
+            img = reader?.acquireLatestImage()
+            if (img != null) break
+            Thread.sleep(150)
+        }
+        if (img == null && ps) {
+            capForced = true
+            try { vd?.setSurface(null); vd?.setSurface(reader?.surface) } catch (_: Throwable) {}
+            for (k in 0 until 8) {
+                img = reader?.acquireLatestImage()
+                if (img != null) break
+                Thread.sleep(150)
+            }
+        }
+        return img
+    }
+
+    // Короткая вибрация, когда колода найдена (можно выключить в настройках)
+    private fun buzz() {
+        try {
+            if (!getSharedPreferences("eurus", MODE_PRIVATE).getBoolean("vibrate", true)) return
+            val eff = VibrationEffect.createOneShot(70, VibrationEffect.DEFAULT_AMPLITUDE)
+            if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java)?.defaultVibrator?.vibrate(eff)
+            else (getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)?.vibrate(eff)
+        } catch (_: Throwable) {}
+    }
+
+    // Скрытое окно поиска: после поиска грузим пустую страницу и усыпляем (сайт с его скриптами не крутится в фоне)
+    private fun sleepSearch() {
+        main.post { try { searchWeb?.loadUrl("about:blank"); searchWeb?.onPause() } catch (_: Throwable) {} }
     }
 
     private fun toBitmap(img: Image): Bitmap {
@@ -264,7 +339,7 @@ class CaptureService : Service() {
     private fun fetchSearchText(nick: String): String? {
         searchLoaded = null
         val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
-        main.post { searchWeb?.loadUrl(url) }
+        main.post { searchWeb?.onResume(); searchWeb?.loadUrl(url) }
         val end = System.currentTimeMillis() + 18_000
         while (System.currentTimeMillis() < end) {
             Thread.sleep(500)
@@ -275,7 +350,8 @@ class CaptureService : Service() {
             val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (e: Exception) { continue }
             val q = try { android.net.Uri.parse(o.optString("href")).getQueryParameter("q") } catch (e: Exception) { null }
             if (o.optBoolean("cf")) {          // сайт просит проверку: окно не показываем, ждать не будем
-                cfSkipUntil = System.currentTimeMillis() + 120_000
+                cfSkipUntil = System.currentTimeMillis() + 30_000
+                cfHit = true
                 return null
             }
             if (o.optBoolean("ok") && q == nick) return o.optString("txt")
@@ -290,7 +366,7 @@ class CaptureService : Service() {
     // confident(игроки): как только в любом ответе есть уверенное совпадение, остальные ответы не ждём.
     private fun siteSearch(queries: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
         if (queries.isEmpty()) return null
-        if (System.currentTimeMillis() < cfSkipUntil) return null // сайт просил проверку: не ждём впустую
+        if (System.currentTimeMillis() < cfSkipUntil) { cfHit = true; return null } // сайт просил проверку: не ждём впустую
         val firstText = fetchSearchText(queries[0]) ?: return null
         val firstPlayers = ApiClient.parseSearchText(firstText)
         if (firstPlayers.isNotEmpty() && confident(firstPlayers))
@@ -352,7 +428,7 @@ class CaptureService : Service() {
             val t1 = System.currentTimeMillis()
             val deck = api!!.deck(tag)
             val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
-            if (deck != null) Stats.report(this, 0, 1)
+            if (deck != null) { Stats.report(this, 0, 1, -1, lastScript); buzz() }
             push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
             else JSONObject().put("status", "error").put("msg", Lang.t("err_nobattles")))
         } catch (e: Exception) {
@@ -389,13 +465,7 @@ class CaptureService : Service() {
 
     // ---------- выбор области ника и клана ----------
     private fun grabFrame(): Bitmap? {
-        var img: Image? = null
-        for (k in 0 until 10) {
-            img = reader?.acquireLatestImage()
-            if (img != null) break
-            Thread.sleep(150)
-        }
-        if (img == null) return null
+        val img = acquireImage() ?: return null
         val sw = img.width; val sh = img.height
         val full = try { toBitmap(img) } finally { img.close() }
         val out = Bitmap.createBitmap(full, 0, 0, sw, sh)
@@ -409,7 +479,9 @@ class CaptureService : Service() {
             if (calib != null) return@post
             root?.visibility = View.INVISIBLE
             exec.schedule(Runnable {
+                captureOn()
                 val bmp = try { grabFrame() } catch (e: Throwable) { null }
+                if (!busy.get()) captureOff()
                 main.post {
                     if (bmp == null) {
                         root?.visibility = View.VISIBLE
@@ -478,13 +550,7 @@ class CaptureService : Service() {
 
     // Один кадр экрана -> полоски ника и клана (+ есть ли значок клана)
     private fun grabStrips(): Frame? {
-        var img: Image? = null
-        for (k in 0 until 8) {
-            img = reader?.acquireLatestImage()
-            if (img != null) break
-            Thread.sleep(150)
-        }
-        if (img == null) return null
+        val img = acquireImage() ?: return null
         val sw = img.width; val sh = img.height
         val bmp = try { toBitmap(img) } finally { img.close() }
         val x = (region[0] * sw).toInt(); val y = (region[1] * sh).toInt()
@@ -528,6 +594,8 @@ class CaptureService : Service() {
                 return
             }
             push(JSONObject().put("status", "searching").put("nick", "…"))
+            cfHit = false
+            captureOn()
             val t0 = System.currentTimeMillis()
             val nickLists = ArrayList<List<String>>()
             val clanLists = ArrayList<List<String>>()
@@ -542,6 +610,7 @@ class CaptureService : Service() {
                 val fr = grabStrips()
                 if (fr == null) {
                     if (!gotFrame) {
+                        Stats.report(this, 0, 0, Stats.R_NR)
                         push(JSONObject().put("status", "error").put("msg", Lang.t("err_noframe")))
                         return
                     }
@@ -578,6 +647,7 @@ class CaptureService : Service() {
             val tOcr = System.currentTimeMillis() - t0
             val hint = if (ocr.tessReady()) "" else Lang.t("hint_tess")
             if (nicks.isEmpty()) {
+                Stats.report(this, 0, 0, Stats.R_NN)
                 push(JSONObject().put("status", "error").put("hint", hint)
                     .put("msg", Lang.t("err_nonick")))
                 return
@@ -602,22 +672,34 @@ class CaptureService : Service() {
             }
             val times = JSONObject().put("ocr", tOcr).put("find", System.currentTimeMillis() - t1)
             if (dbgOn) writeDebug(dbg, nicks, clans, clanTag, noClan, out, tOcr, System.currentTimeMillis() - t1)
-            Stats.report(this, 1, if (out.deck != null) 1 else 0)
+            val script = Stats.scriptOf(nicks[0])
+            lastScript = script
+            val reason = when {
+                out.deck != null -> -1
+                out.choices.isNotEmpty() -> Stats.R_CH
+                cfHit -> Stats.R_CF
+                else -> Stats.R_NF
+            }
+            Stats.report(this, 1, if (out.deck != null) 1 else 0, reason, script)
             when {
-                out.deck != null -> push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times))
+                out.deck != null -> { push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times)); buzz() }
                 out.choices.isNotEmpty() -> {
                     val arr = JSONArray()
                     for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag))
                     push(JSONObject().put("status", "choose").put("nick", nicks[0]).put("choices", arr)
-                        .put("diag", out.diag).put("cf", out.cf).put("t", times))
+                        .put("diag", out.diag).put("t", times))
                 }
+                // сайт просил проверку: это не «игрока нет», а «сайт временно недоступен»
+                cfHit -> push(JSONObject().put("status", "hint").put("msg", Lang.t("site_busy", nicks[0])))
                 else -> push(JSONObject().put("status", "notfound").put("nick", nicks[0])
                     .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint)
-                    .put("diag", out.diag).put("cf", out.cf).put("t", times))
+                    .put("diag", out.diag).put("t", times))
             }
         } catch (e: Exception) {
             push(JSONObject().put("status", "error").put("msg", e.message ?: Lang.t("err_generic")))
         } finally {
+            captureOff()
+            sleepSearch()
             busy.set(false)
         }
     }
@@ -654,6 +736,8 @@ class CaptureService : Service() {
 
     override fun onDestroy() {
         try { getSharedPreferences("eurus", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(langListener) } catch (_: Throwable) {}
+        destroyed = true
+        try { Stats.flush(applicationContext) } catch (_: Throwable) {}
         exec.shutdownNow()
         ioPool.shutdownNow()
         try { ocr.close() } catch (_: Throwable) {}

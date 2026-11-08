@@ -211,7 +211,10 @@ class ApiClient(private val token: String) {
                 .ifEmpty { icons?.optString("medium", "").orEmpty() }
             val cost = c.optInt("elixirCost", 0)
             if (cost > 0) { sum += cost; n++ }
-            cards.put(JSONObject().put("name", c.getString("name")).put("level", c.optInt("level"))
+            // API отдаёт уровень в шкале редкости (у эпиков 11 = 16 в игре): приводим к игровому через maxLevel
+            val raw = c.optInt("level", 0); val mx = c.optInt("maxLevel", 0)
+            val lvl = if (raw > 0 && mx > 0) (raw + LEVEL_CAP - mx).coerceIn(1, LEVEL_CAP) else 0
+            cards.put(JSONObject().put("name", c.getString("name")).put("level", raw).put("lvl", lvl)
                 .put("evo", evo).put("cost", cost).put("icon", icon))
         }
         val towers = JSONArray()
@@ -227,7 +230,24 @@ class ApiClient(private val token: String) {
     /** Колода по известному тегу (когда пользователь выбрал игрока из списка). */
     fun deck(tag: String): JSONObject? = lastDeck(tag)
 
+    /** Адреса иконок всех карт (обычные и эволюции), чтобы заранее положить их в кэш на телефоне. */
+    fun cardIconUrls(): List<String> {
+        val items = JSONObject(get("/cards")).optJSONArray("items") ?: return emptyList()
+        val out = LinkedHashSet<String>()
+        for (i in 0 until items.length()) {
+            val ic = items.optJSONObject(i)?.optJSONObject("iconUrls") ?: continue
+            for (k in listOf("medium", "evolutionMedium")) {
+                val u = ic.optString(k, "")
+                if (u.startsWith("https://")) out.add(u)
+            }
+        }
+        return out.toList()
+    }
+
     companion object {
+        /** Максимальный уровень карты в игре (с ноября 2025 это 16). */
+        const val LEVEL_CAP = 16
+
         /** Разбор текста страницы поиска royaleapi.com: имя, тег, клан, «Banned». Запасной путь, если разбор по разметке не сработал. */
         fun parseSearchText(text: String): List<SitePlayer> {
             val tagRe = Regex("^#[0289PYLQGRJCUV]{3,12}$")
