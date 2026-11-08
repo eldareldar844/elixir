@@ -113,7 +113,7 @@ class CaptureService : Service() {
         val data = i.getParcelableExtra<Intent>("data")
         if (data == null) { stopSelf(); return START_NOT_STICKY }
         showOverlay()
-        main.postDelayed(warmTick, 15_000) // прогрев не сразу, чтобы не нагружать телефон во время загрузки игры
+        main.postDelayed(warmTick, 5_000) // прогрев не сразу, чтобы не нагружать телефон во время загрузки игры
         startCapture(i.getIntExtra("code", 0), data)
         if (!prefs.getBoolean("calibrated", false)) {
             main.postDelayed({ push(JSONObject().put("status", "hint")

@@ -199,11 +199,22 @@ class ApiClient(private val token: String) {
         val pf = pool.submit(Callable<String?> { try { getOrNull("/players/${enc(tag)}") } catch (_: Exception) { null } })
         val log = JSONArray(get("/players/${enc(tag)}/battlelog"))
         if (log.length() == 0) return null
-        val b = log.getJSONObject(0)
-        val me = b.getJSONArray("team").getJSONObject(0)
-        val src = me.getJSONArray("cards")
+        // Дуэль пропускаем: в ней карты нескольких колод идут одним списком (и это не обычная колода игрока).
+        // Берём самый свежий бой, где у игрока ровно 8 карт и режим не Дуэль; если такого нет, берём первый бой и только его первые 8 карт.
+        var b = log.getJSONObject(0)
+        var me = b.getJSONArray("team").getJSONObject(0)
+        var src = me.getJSONArray("cards")
+        var picked = false
+        for (j in 0 until log.length()) {
+            val bj = log.getJSONObject(j)
+            val mj = bj.optJSONArray("team")?.optJSONObject(0) ?: continue
+            val cj = mj.optJSONArray("cards") ?: continue
+            val modeJ = (bj.optJSONObject("gameMode")?.optString("name", "") ?: "") + " " + bj.optString("type", "")
+            if (cj.length() == 8 && !modeJ.contains("duel", ignoreCase = true)) { b = bj; me = mj; src = cj; picked = true; break }
+        }
+        val srcLen = if (picked) src.length() else minOf(src.length(), 8)
         val cards = JSONArray(); var sum = 0; var n = 0
-        for (i in 0 until src.length()) {
+        for (i in 0 until srcLen) {
             val c = src.getJSONObject(i)
             val icons = c.optJSONObject("iconUrls")
             val evo = c.optInt("evolutionLevel", 0) > 0
