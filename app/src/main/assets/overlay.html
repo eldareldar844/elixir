@@ -19,6 +19,7 @@ body{font:10px system-ui,sans-serif;color:var(--tx);padding:2px}
 .k img{width:100%;display:block}
 .k i{position:absolute;right:2px;bottom:2px;min-width:15px;height:15px;line-height:15px;text-align:center;font:800 9px Orbitron,monospace;font-style:normal;color:#fff;background:#c026d3;border-radius:50%;box-shadow:0 0 6px #c026d3,inset 0 0 3px #f0abfc}
 .k.evo{border-color:#c0f;box-shadow:0 0 8px #c0f}
+.k.hero{border-color:#ffc400;box-shadow:0 0 8px #ffc400}
 .k b{position:absolute;left:2px;top:2px;min-width:14px;height:13px;line-height:13px;padding:0 2px;text-align:center;font:800 8px Orbitron,monospace;color:#fff;background:rgba(0,0,0,.62);border-radius:4px}.k b.mx{color:#ffd84d}
 .f{margin-top:3px;display:flex;justify-content:space-between;color:var(--c);font:600 8px Orbitron}
 .ch{display:block;width:100%;text-align:left;background:rgba(var(--br),.25);border:1px solid rgba(var(--cr),.35);color:var(--tx);border-radius:7px;padding:4px 7px;margin-top:4px;font:600 10px system-ui,sans-serif}.ch:active{background:var(--b)}.ch small{display:block;color:var(--sub2);font-weight:500;font-size:8.5px}
@@ -69,7 +70,7 @@ function render(s){
  if(s.status!=='ok'||!s.deck)return;
  const d=s.deck;
  v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+'</div>'+pl(d)+'<div class="g">'+
- d.cards.map(c=>'<div class="k'+(c.evo?' evo':'')+'"><img src="'+esc(c.icon)+'" alt="">'+(c.cost?'<i>'+esc(c.cost)+'</i>':'')+(c.lvl>0?'<b'+(c.lvl>=16?' class="mx"':'')+'>'+esc(c.lvl)+'</b>':'')+'</div>').join('')+
+ d.cards.map(c=>'<div class="k'+(c.evo?' evo':'')+(c.hero?' hero':'')+'"><img src="'+esc(c.icon)+'" alt="">'+(c.cost?'<i>'+esc(c.cost)+'</i>':'')+(c.lvl>0?'<b'+(c.lvl>=16?' class="mx"':'')+'>'+esc(c.lvl)+'</b>':'')+'</div>').join('')+
  '</div><div class="f"><span>AVG ⚡ '+esc(d.avg)+'</span><span>'+esc((d.towers||[]).join(' / '))+'</span></div>'+tmr(s);
 }
 try{setLang(Android.lang())}catch(e){}

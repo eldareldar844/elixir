@@ -143,8 +143,10 @@ class CaptureService : Service() {
     // ---------- окно оверлея: размер, прозрачность, тема, цвет, значок в свёрнутом виде ----------
     private var ovLp: WindowManager.LayoutParams? = null
     private var ovHandle: View? = null
-    private var ovMini: MiniLogo? = null
+    private var ovMini: EdgeTab? = null
     private var ovCollapsed = false
+    private var ovRight = false        // свёрнутая полоска у правого края (иначе у левого)
+    private var ovToEdge = false       // при разворачивании поставить окно у того же края
 
     private fun ovPrefs() = getSharedPreferences("eurus", MODE_PRIVATE)
     private fun ovScale() = ovPrefs().getInt("o_scale", 100).coerceIn(70, 140) / 100f
@@ -162,21 +164,26 @@ class CaptureService : Service() {
         val dm = resources.displayMetrics
         val sc = ovScale()
         val acc = ovAccent()
-        val miniPx = (44 * dm.density * sc).toInt()
+        val tabW = (30 * dm.density * sc).toInt()
+        val tabH = (76 * dm.density * sc).toInt()
         lp.alpha = ovAlpha()
-        ovMini?.layoutParams = LinearLayout.LayoutParams(miniPx, miniPx)
-        ovMini?.setRing(acc, 2.5f * dm.density)
+        ovMini?.layoutParams = LinearLayout.LayoutParams(tabW, tabH)
+        ovMini?.setColor(acc)
+        ovMini?.right = ovRight
         ovHandle?.setBackgroundColor((acc and 0xFFFFFF) or 0x66000000)
-        if (ovCollapsed) { lp.width = miniPx; lp.height = WindowManager.LayoutParams.WRAP_CONTENT }
+        if (ovCollapsed) { lp.width = tabW; lp.height = WindowManager.LayoutParams.WRAP_CONTENT }
         else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (244 * dm.density * sc).toInt() }
-        val h = if (ovCollapsed) miniPx else lp.height
+        val h = if (ovCollapsed) tabH else lp.height
         lp.x = lp.x.coerceIn(0, maxOf(0, dm.widthPixels - lp.width))
+        // свёрнутая полоска и только что развёрнутое окно прижаты к своему краю
+        if (ovCollapsed || ovToEdge) { lp.x = if (ovRight) maxOf(0, dm.widthPixels - lp.width) else 0; ovToEdge = false }
         lp.y = lp.y.coerceIn(0, maxOf(0, dm.heightPixels - h))
         web?.evaluateJavascript("setStyle(" + styleJson() + ")", null)
         try { wm.updateViewLayout(col, lp) } catch (_: Exception) {}
     }
 
     private fun applyCollapsed(c: Boolean) {
+        if (!c && ovCollapsed) ovToEdge = true
         ovCollapsed = c
         ovHandle?.visibility = if (c) View.GONE else View.VISIBLE
         web?.visibility = if (c) View.GONE else View.VISIBLE
@@ -184,7 +191,14 @@ class CaptureService : Service() {
         applyStyle()
     }
 
-    private fun setCollapsed(c: Boolean) {
+    /** side: true = правый край, false = левый, null = ближайший к окну. */
+    private fun setCollapsed(c: Boolean, side: Boolean? = null) {
+        if (c) {
+            val lp = ovLp
+            val sw = resources.displayMetrics.widthPixels
+            ovRight = side ?: (lp != null && lp.x + lp.width / 2 > sw / 2)
+            ovPrefs().edit().putBoolean("o_right", ovRight).apply()
+        }
         ovPrefs().edit().putBoolean("o_collapsed", c).apply()
         applyCollapsed(c)
     }
@@ -194,6 +208,7 @@ class CaptureService : Service() {
         val d = resources.displayMetrics.density
         fun dp(x: Int) = (x * d).toInt()
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
+        ovRight = prefs.getBoolean("o_right", false)
         val handle = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(14))
         }
@@ -208,7 +223,16 @@ class CaptureService : Service() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                     val r = request ?: return null
                     if (r.method != "GET") return null
-                    return IconCache.response(applicationContext, r.url.toString())
+                    val u = r.url.toString()
+                    // иконки, которые лежат внутри приложения (assets/cards), например эво Королевы лучниц и Король варваров
+                    if (u.startsWith(ApiClient.ICON_HOST) && u.endsWith(".png")) {
+                        return try {
+                            WebResourceResponse("image/png", null, 200, "OK",
+                                mapOf("Access-Control-Allow-Origin" to "*"),
+                                assets.open("cards/" + u.removePrefix(ApiClient.ICON_HOST)))
+                        } catch (_: Throwable) { null }
+                    }
+                    return IconCache.response(applicationContext, u)
                 }
             }
             val html = assets.open("overlay.html").bufferedReader().readText()
@@ -235,8 +259,8 @@ class CaptureService : Service() {
             }
         }
         searchWeb = sw
-        // значок свёрнутого окна: логотип в круге, кольцо одного цвета (цвет оверлея)
-        val mini = MiniLogo(this).apply { visibility = View.GONE }
+        // свёрнутое окно: тонкая полоска у края экрана, вытаскивается свайпом внутрь
+        val mini = EdgeTab(this).apply { visibility = View.GONE }
         ovMini = mini
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(mini) }
         val lp = WindowManager.LayoutParams(
@@ -246,7 +270,7 @@ class CaptureService : Service() {
         ).apply { gravity = Gravity.TOP or Gravity.START; x = prefs.getInt("ox", dp(8)); y = prefs.getInt("oy", dp(150)) }
         ovLp = lp
         // перетаскивание за полоску или значок; короткое нажатие сворачивает / разворачивает; положение запоминается
-        fun drag(v: View, onTap: () -> Unit) {
+        fun drag(v: View, onTap: () -> Unit, onDrop: (() -> Unit)? = null) {
             var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
             v.setOnTouchListener { _, e ->
                 when (e.action) {
@@ -256,14 +280,46 @@ class CaptureService : Service() {
                         if (moved) { lp.x = ox + (e.rawX - sx).toInt(); lp.y = oy + (e.rawY - sy).toInt(); wm.updateViewLayout(col, lp) }
                     }
                     MotionEvent.ACTION_UP -> {
-                        if (moved) prefs.edit().putInt("ox", lp.x).putInt("oy", lp.y).apply() else onTap()
+                        if (moved) { prefs.edit().putInt("ox", lp.x).putInt("oy", lp.y).apply(); onDrop?.invoke() } else onTap()
                     }
                 }
                 true
             }
         }
-        drag(handle) { setCollapsed(true) }
-        drag(mini) { setCollapsed(false) }
+        // окно можно утащить за левый или правый край: оно свернётся в полоску с той стороны
+        drag(handle, { setCollapsed(true) }) {
+            val sw = resources.displayMetrics.widthPixels
+            if (lp.x < -dp(40)) setCollapsed(true, false)
+            else if (lp.x + lp.width > sw + dp(40)) setCollapsed(true, true)
+        }
+        // полоска: свайп от края внутрь разворачивает окно, вертикальное движение двигает полоску вдоль края; простое касание ничего не делает
+        run {
+            var sx = 0f; var sy = 0f; var oy = 0; var mode = 0
+            mini.setOnTouchListener { _, e ->
+                val dx = e.rawX - sx; val dy = e.rawY - sy
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; oy = lp.y; mode = 0 }
+                    MotionEvent.ACTION_MOVE -> {
+                        val inward = if (ovRight) -dx else dx
+                        if (mode == 0) {
+                            if (inward > dp(22) && Math.abs(dx) > Math.abs(dy)) { mode = 2; setCollapsed(false) }
+                            else if (Math.abs(dy) > dp(10) && Math.abs(dy) > Math.abs(dx)) mode = 1
+                        }
+                        if (mode == 1) {
+                            val maxY = maxOf(0, resources.displayMetrics.heightPixels - mini.height)
+                            lp.y = (oy + dy).toInt().coerceIn(0, maxY)
+                            try { wm.updateViewLayout(col, lp) } catch (_: Exception) {}
+                        }
+                    }
+                    MotionEvent.ACTION_UP -> if (mode == 1) prefs.edit().putInt("oy", lp.y).apply()
+                }
+                true
+            }
+            // зона полоски не должна отдавать касания системному жесту «Назад»
+            mini.addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
+                if (Build.VERSION.SDK_INT >= 29) v.systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, r - l, b - t))
+            }
+        }
         root = col
         wm.addView(col, lp)
         // Окно поиска: размером с обычный экран (с 1 пикселем проверка Cloudflare часто не проходит), почти прозрачное и не ловит нажатия,

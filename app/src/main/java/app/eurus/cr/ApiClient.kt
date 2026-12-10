@@ -214,19 +214,63 @@ class ApiClient(private val token: String) {
         }
         val srcLen = if (picked) src.length() else minOf(src.length(), 8)
         val cards = JSONArray(); var sum = 0; var n = 0
+        // Сначала определяем вид каждой карты (обычная / эво / герой), потом приводим к правилам слотов.
+        class Slot(val c: JSONObject, var kind: Int, val name: String)
+        val slots = ArrayList<Slot>()
         for (i in 0 until srcLen) {
             val c = src.getJSONObject(i)
+            val name = c.getString("name")
             val icons = c.optJSONObject("iconUrls")
-            val evo = c.optInt("evolutionLevel", 0) > 0
-            val icon = (if (evo) icons?.optString("evolutionMedium", "") else "").orEmpty()
-                .ifEmpty { icons?.optString("medium", "").orEmpty() }
+            val el = c.optInt("evolutionLevel", 0)
+            val hasEvo = !icons?.optString("evolutionMedium", "").isNullOrEmpty()
+            val hasHero = !icons?.optString("heroMedium", "").isNullOrEmpty()
+            // API ставит evolutionLevel > 0 и у эво, и у героев: 1 = эво, 2 = герой.
+            // Если у карты есть только один из двух вариантов иконки, берём его без догадок.
+            val kind = when {
+                name == AQ && el > 0 -> KIND_EVO            // эво Королевы лучниц
+                name == BK && el > 0 -> KIND_HERO
+                el <= 0 -> KIND_NORMAL
+                hasHero && !hasEvo -> KIND_HERO
+                hasEvo && !hasHero -> KIND_EVO
+                el >= 2 -> KIND_HERO
+                else -> KIND_EVO
+            }
+            slots.add(Slot(c, kind, name))
+        }
+        // Правила слотов: 1-й = эво или обычная; 2-й = герой или обычная; 3-й = герой, эво или обычная; остальные только обычные.
+        // Эво Королевы лучниц занимает слот героя, поэтому 1-й слот при ней всегда обычная карта.
+        val aqEvo = slots.any { it.name == AQ && it.kind == KIND_EVO }
+        for ((i, s) in slots.withIndex()) {
+            val isAq = s.name == AQ && s.kind == KIND_EVO
+            if (isAq) { if (i > 2) s.kind = KIND_NORMAL; continue }
+            when (i) {
+                0 -> if (s.kind == KIND_HERO || aqEvo) s.kind = KIND_NORMAL
+                1 -> if (s.kind == KIND_EVO) s.kind = KIND_NORMAL
+                2 -> {}
+                else -> s.kind = KIND_NORMAL
+            }
+        }
+        for (s in slots) {
+            val c = s.c
+            val icons = c.optJSONObject("iconUrls")
+            val api = when (s.kind) {
+                KIND_EVO -> icons?.optString("evolutionMedium", "")
+                KIND_HERO -> icons?.optString("heroMedium", "")
+                else -> ""
+            }.orEmpty().ifEmpty { icons?.optString("medium", "").orEmpty() }
+            // Новые карты: если иконки нет в API, берём картинку из приложения
+            val icon = when {
+                s.name == AQ && s.kind == KIND_EVO -> ICON_AQ_EVO
+                s.name == BK && s.kind == KIND_HERO -> ICON_BK_HERO
+                else -> api
+            }
             val cost = c.optInt("elixirCost", 0)
             if (cost > 0) { sum += cost; n++ }
             // API отдаёт уровень в шкале редкости (у эпиков 11 = 16 в игре): приводим к игровому через maxLevel
             val raw = c.optInt("level", 0); val mx = c.optInt("maxLevel", 0)
             val lvl = if (raw > 0 && mx > 0) (raw + LEVEL_CAP - mx).coerceIn(1, LEVEL_CAP) else 0
-            cards.put(JSONObject().put("name", c.getString("name")).put("level", raw).put("lvl", lvl)
-                .put("evo", evo).put("cost", cost).put("icon", icon))
+            cards.put(JSONObject().put("name", s.name).put("level", raw).put("lvl", lvl)
+                .put("evo", s.kind == KIND_EVO).put("hero", s.kind == KIND_HERO).put("cost", cost).put("icon", icon))
         }
         val towers = JSONArray()
         me.optJSONArray("supportCards")?.let { for (i in 0 until it.length()) towers.put(it.getJSONObject(i).getString("name")) }
@@ -247,7 +291,7 @@ class ApiClient(private val token: String) {
         val out = LinkedHashSet<String>()
         for (i in 0 until items.length()) {
             val ic = items.optJSONObject(i)?.optJSONObject("iconUrls") ?: continue
-            for (k in listOf("medium", "evolutionMedium")) {
+            for (k in listOf("medium", "evolutionMedium", "heroMedium")) {
                 val u = ic.optString(k, "")
                 if (u.startsWith("https://")) out.add(u)
             }
@@ -258,6 +302,16 @@ class ApiClient(private val token: String) {
     companion object {
         /** Максимальный уровень карты в игре (с ноября 2025 это 16). */
         const val LEVEL_CAP = 16
+
+        private const val KIND_NORMAL = 0
+        private const val KIND_EVO = 1
+        private const val KIND_HERO = 2
+        private const val AQ = "Archer Queen"
+        private const val BK = "Barbarian King"
+        /** Иконки лежат в assets/cards, оверлей получает их через shouldInterceptRequest (CaptureService). */
+        const val ICON_HOST = "https://eurus.local/cards/"
+        private const val ICON_AQ_EVO = ICON_HOST + "archer_queen_evo.png"
+        private const val ICON_BK_HERO = ICON_HOST + "barbarian_king_hero.png"
 
         /** Разбор текста страницы поиска royaleapi.com: имя, тег, клан, «Banned». Запасной путь, если разбор по разметке не сработал. */
         fun parseSearchText(text: String): List<SitePlayer> {
