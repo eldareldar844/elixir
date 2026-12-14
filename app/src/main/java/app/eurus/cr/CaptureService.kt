@@ -749,8 +749,9 @@ class CaptureService : Service() {
     }
 
     // Строка, по которой область делится на ник (сверху) и клан (снизу): середина самой широкой «пустой» полосы между двумя строками текста.
-    // Пустая строка = почти нет тёмных пикселей (у обоих текстов есть тёмная обводка). Полоса должна иметь текст и выше, и ниже.
-    // Если такой полосы нет (например, тёмный фон), делим пополам, как раньше.
+    // Пустая строка = почти нет тёмных пикселей (у обоих текстов есть тёмная обводка). Выше полосы должен быть текст ника (не меньше 20% всех
+    // тёмных пикселей), ниже текст клана (не меньше 15%). Если пустых строк нет (хвосты букв ника касаются клана), режем по самой «тонкой»
+    // строке между ними. Если и её нет (например, тёмный фон), делим пополам, как раньше.
     private fun splitRow(crop: Bitmap): Int {
         val w = crop.width; val h = crop.height
         val fallback = (h / 2).coerceAtLeast(1)
@@ -767,10 +768,13 @@ class CaptureService : Service() {
             }
             cnt[yy] = n
         }
+        val pre = IntArray(h + 1)
+        for (i in 0 until h) pre[i + 1] = pre[i] + cnt[i]
+        val tot = pre[h]
         val thr = maxOf(2, w / 200)
         var firstText = -1; var lastText = -1
         for (yy in 0 until h) if (cnt[yy] > thr) { if (firstText < 0) firstText = yy; lastText = yy }
-        if (firstText < 0) return fallback
+        if (firstText < 0 || tot == 0) return fallback
         val lo = (h * 0.25f).toInt(); val hi = (h * 0.78f).toInt()
         var bestLen = 0; var bestMid = -1
         var y = lo
@@ -778,11 +782,24 @@ class CaptureService : Service() {
             if (cnt[y] <= thr) {
                 val s0 = y
                 while (y < hi && cnt[y] <= thr) y++
-                // полоса годится, если выше неё есть текст ника, а ниже текст клана
-                if (firstText < s0 && lastText >= y && y - s0 > bestLen) { bestLen = y - s0; bestMid = (s0 + y - 1) / 2 }
+                val enough = pre[s0] * 5 >= tot && (tot - pre[y]) * 100 >= tot * 15
+                if (firstText < s0 && lastText >= y && enough && y - s0 > bestLen) { bestLen = y - s0; bestMid = (s0 + y - 1) / 2 }
             } else y++
         }
-        return if (bestLen >= 3 && bestMid in 1 until h) bestMid else fallback
+        if (bestLen >= 1 && bestMid in 1 until h) return bestMid
+        // пустых строк нет: самая «тонкая» строка между двумя текстами (сумма по трём соседним строкам)
+        var vy = -1; var vv = Int.MAX_VALUE
+        for (yy in lo until hi) {
+            val sm = cnt[maxOf(0, yy - 1)] + cnt[yy] + cnt[minOf(h - 1, yy + 1)]
+            if (sm < vv) { vv = sm; vy = yy }
+        }
+        if (vy > 0) {
+            var ma = 0; var mb = 0
+            for (yy in 0 until vy) ma = maxOf(ma, cnt[yy])
+            for (yy in vy until h) mb = maxOf(mb, cnt[yy])
+            if (vv * 5 <= 6 * minOf(ma, mb) && pre[vy] * 5 >= tot && (tot - pre[vy]) * 100 >= tot * 15) return vy
+        }
+        return fallback
     }
 
     // Объединяет варианты из нескольких кадров: чаще встречающиеся выше, при равенстве сохраняется исходный порядок
@@ -832,6 +849,7 @@ class CaptureService : Service() {
             var noBadge = false
             var gotFrame = false
             var fastNick = false
+            var prevRaw: Set<String>? = null
             val dbgOn = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
             val dbg = StringBuilder()
             // До трёх кадров: следующий берём, только если ник прочитан неуверенно
@@ -862,8 +880,9 @@ class CaptureService : Service() {
                 }
                 fr.nick.recycle(); if (!clanLate) fr.clan.recycle() // если распознаватель ещё читает полоску клана, её не трогаем
                 // повторный кадр дал те же варианты, что и предыдущий: ещё один ничего не изменит
-                val same = attempt > 0 && nickLists.isNotEmpty() &&
-                    nickR.candidates.map { TextUtil.skeleton(it) } == nickLists.last().map { TextUtil.skeleton(it) }
+                val rawSk = nickR.raw.map { TextUtil.skeleton(it) }.toSet()
+                val same = attempt > 0 && prevRaw != null && rawSk == prevRaw
+                prevRaw = rawSk
                 nickLists.add(nickR.candidates)
                 if (nickR.fast) fastNick = true
                 if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw) }
@@ -914,7 +933,9 @@ class CaptureService : Service() {
                 out.choices.isNotEmpty() -> {
                     val arr = JSONArray()
                     for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag))
+                    val ro = out.choices.all { it.roster }
                     push(JSONObject().put("status", "choose").put("nick", nicks[0]).put("choices", arr)
+                        .put("roster", ro).put("clan", if (ro) out.choices[0].clan else "")
                         .put("diag", out.diag).put("t", times))
                 }
                 // сайт просил проверку: это не «игрока нет», а «сайт временно недоступен»

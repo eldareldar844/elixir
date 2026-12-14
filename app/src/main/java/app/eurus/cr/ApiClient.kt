@@ -18,7 +18,8 @@ import java.util.concurrent.TimeUnit
 
 class ApiClient(private val token: String) {
     /** Вариант на выбор, если уверенного совпадения нет. */
-    class Choice(val name: String, val clan: String, val tag: String, val score: Double)
+    // roster = участник клана из списка «кто из них?» (ник не прочитан), а не вариант по сходству имени
+    class Choice(val name: String, val clan: String, val tag: String, val score: Double, val roster: Boolean = false)
     /** deck != null: игрок найден. Иначе choices (до 4 вариантов) и diag (что происходило при поиске). */
     class Outcome(val deck: JSONObject?, val choices: List<Choice>, val diag: String, val cf: Boolean = false,
                   /** Если игрока нашли по перечитанному нику: какие варианты ника использовались (иначе пусто). */
@@ -27,7 +28,7 @@ class ApiClient(private val token: String) {
     /** cf = сайт просит проверку Cloudflare (игроков нет, нужна ручная проверка). */
     class SiteOut(val players: List<SitePlayer>, val note: String, val cf: Boolean = false)
 
-    private class Mem(val name: String, val tag: String, val clanName: String, val strong: Boolean)
+    private class Mem(val name: String, val tag: String, val clanName: String, val strong: Boolean, val lastSeen: String = "")
     private class ClanRef(val tag: String, val name: String, val strong: Boolean)
     private class ClanHit(val tag: String?, val choices: List<Choice>, val clans: Int, val members: Int)
     private class Ranked(val total: Double, val sim: Double, val p: SitePlayer)
@@ -161,7 +162,7 @@ class ApiClient(private val token: String) {
                     val ms = JSONObject(body).getJSONArray("items")
                     for (j in 0 until ms.length()) {
                         val m = ms.getJSONObject(j)
-                        out.add(Mem(m.getString("name"), m.getString("tag"), c.name, c.strong))
+                        out.add(Mem(m.getString("name"), m.getString("tag"), c.name, c.strong, m.optString("lastSeen", "")))
                     }
                 }
                 out
@@ -169,6 +170,8 @@ class ApiClient(private val token: String) {
         }
         var best = 0.0; var bestTag: String? = null
         val scored = ArrayList<Pair<Double, Mem>>()
+        val rosterAll = ArrayList<Mem>()          // участники клана с почти точным названием (для списка «кто из них?»)
+        val strongClans = clans.count { it.strong }
         var members = 0
         var err: Exception? = null
         for (k in clans.indices) {
@@ -176,13 +179,15 @@ class ApiClient(private val token: String) {
             val list = try { fut.get() } catch (e: Exception) { err = e; continue }
             for (m in list) {
                 members++
+                if (m.strong) rosterAll.add(m)
                 var top = 0.0
                 for (n in nicks) {
                     val s = TextUtil.sim(m.name, n)
                     if (s > top) top = s
                     if (s >= TextUtil.threshold(n, 0.7) && s > best) { best = s; bestTag = m.tag }
                 }
-                if (top >= 0.55) scored.add(top to m)
+                // игрок из клана с непохожим названием показываем, только если ник почти совпал
+                if (top >= 0.55 && (m.strong || top >= 0.75)) scored.add(top to m)
             }
             if (best >= 0.92) break
         }
@@ -197,6 +202,17 @@ class ApiClient(private val token: String) {
             return ClanHit(sorted[0].second.tag, emptyList(), clans.size, members)
         }
         val ch = sorted.take(6).map { Choice(it.second.name, it.second.clanName, it.second.tag, it.first) }
+        // Ник не читается, но клан найден уверенно (название почти совпало, и такой клан один): показываем его участников.
+        // Сначала те, чьё имя хоть чем-то похоже на прочитанное, затем те, кто заходил в игру недавно (соперник сейчас играет).
+        if (ch.isEmpty() && strongClans == 1 && rosterAll.size in 2..80) {
+            val roster = rosterAll.map { m ->
+                var top = 0.0
+                for (n in nicks) top = maxOf(top, TextUtil.sim(m.name, n))
+                Triple(m, if (top >= 0.35) top else 0.0, m.lastSeen)
+            }.sortedWith(compareByDescending<Triple<Mem, Double, String>> { it.second }.thenByDescending { it.third })
+                .take(12).map { Choice(it.first.name, it.first.clanName, it.first.tag, it.second, true) }
+            return ClanHit(null, roster, clans.size, members)
+        }
         return ClanHit(null, ch, clans.size, members)
     }
 
@@ -227,11 +243,16 @@ class ApiClient(private val token: String) {
         val o = JSONObject(body)
         val pol = o.optJSONObject("currentPathOfLegendSeasonResult")
         val league = pol?.optInt("leagueNumber", 0) ?: 0
+        // рекорд за все сезоны Path of Legends: лучшая лига, а в Абсолютном чемпионе ещё и медали
+        val best = o.optJSONObject("bestPathOfLegendSeasonResult")
+        val bl = best?.optInt("leagueNumber", 0) ?: 0
         val w = o.optInt("wins", -1); val l = o.optInt("losses", -1)
         return JSONObject()
             .put("trophies", o.optInt("trophies", -1))
             .put("league", league)
             .put("medals", if (league >= 10) (pol?.optInt("trophies", -1) ?: -1) else -1)
+            .put("bestLeague", bl)
+            .put("bestMedals", if (bl >= 10) (best?.optInt("trophies", -1) ?: -1) else -1)
             .put("wr", if (w >= 0 && l >= 0 && w + l > 0) Math.round(w * 100.0 / (w + l)).toInt() else -1)
     }
 
@@ -558,7 +579,8 @@ class ApiClient(private val token: String) {
         }
         val dg = ArrayList(diag)
         if (tag != null && deck == null) dg.add(Lang.t("err_nobattles"))
-        val uniq = found.sortedByDescending { it.score }.distinctBy { it.tag }.take(4)
+        val real = found.filter { !it.roster }.sortedByDescending { it.score }.distinctBy { it.tag }.take(4)
+        val uniq = if (real.isNotEmpty()) real else found.filter { it.roster }.distinctBy { it.tag }.take(12)
         return Outcome(deck, if (deck != null) emptyList() else uniq, dg.joinToString(" · "), cf, used)
     }
 }
