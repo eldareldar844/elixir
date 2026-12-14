@@ -60,17 +60,19 @@ class Ocr(private val dir: File) {
     private val paddle = PaddleRec(File(dir, "paddle"))
     private val paddleTh = PaddleRec(File(dir, "paddle_thai"), "thai")
     private val paddleEl = PaddleRec(File(dir, "paddle_greek"), "greek")
+    private val paddleAr = PaddleRec(File(dir, "paddle_arabic"), "arabic", true, "ar")
     private fun tessDataReady(): Boolean = tessLangs.all { dataFile(it).length() > 100_000 }
     private fun tessExtraReady(): Boolean = (tessExtraLangs + "eng").all { dataFile(it).length() > minSize(it) }
 
     /** Готов хотя бы один распознаватель кириллицы: Paddle (основной) или Tesseract (запасной, нужен для арабского). */
     fun tessReady(): Boolean = paddle.ready() || tessDataReady()
 
-    /** Скачивает модели и словари: Tesseract (кириллица, арабский, иврит) и Paddle (кириллица, тайский, греческий); около 30 МБ, один раз. Вызывать не из главного потока. */
+    /** Скачивает модели и словари: Tesseract (кириллица, арабский, иврит) и Paddle (кириллица, тайский, греческий, арабский); около 40 МБ, один раз. Вызывать не из главного потока. */
     fun ensureTessData() {
         try { paddle.ensureFiles() } catch (_: Throwable) {}
         try { paddleTh.ensureFiles() } catch (_: Throwable) {}
         try { paddleEl.ensureFiles() } catch (_: Throwable) {}
+        try { paddleAr.ensureFiles() } catch (_: Throwable) {}
         val http = OkHttpClient.Builder().callTimeout(120, TimeUnit.SECONDS).build()
         for (lang in tessLangs + tessExtraLangs) {
             val f = dataFile(lang)
@@ -304,6 +306,7 @@ class Ocr(private val dir: File) {
 
         // Тайский, иврит, греческий: отдельный проход Tesseract, только если ни один распознаватель не дал чистого результата
         var xt = ""
+        var xt2 = ""
         var extraSure = false
         val anyClean = latOk || maskOk || tessSure || jaKana || koClean || zhHan ||
             (TextUtil.hasDeva(dvT) && !TextUtil.mixedScripts(dvT)) ||
@@ -321,13 +324,24 @@ class Ocr(private val dir: File) {
             if (bx != null) { xt = bx.first; ordered.add(0, bx.first); extraSure = bx.second >= 70 }
         }
 
+        // Арабский: Tesseract читает его слабо на стилизованном шрифте, модель Paddle даёт второе чтение; в поиск идут оба
+        val arHint = tr != null && TextUtil.hasArabic(tr.first)
+        if (arHint || !anyClean) {
+            val pa = try { paddleAr.read(strip, nickLine) } catch (_: Throwable) { null }
+            if (pa != null && pa.second >= 50 && TextUtil.hasArabic(pa.first)) {
+                if (pa.second >= (tr?.second ?: 0)) ordered.add(0, pa.first) else ordered.add(pa.first)
+                if (pa.second >= 75) extraSure = true
+                xt2 = pa.first
+            }
+        }
+
         val seen = HashSet<String>()
         val unique = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }
         // непохожее на ник (сплошные знаки) уходит в конец списка
         val cands = finish(unique.filter { TextUtil.plausible(it) } + unique.filter { !TextUtil.plausible(it) }, nickLine, 6)
-        val raw = listOf(lat, maskT, zhT, jaT, koT, dvT, tr?.first.orEmpty(), xt).filter { it.isNotBlank() }
+        val raw = listOf(lat, maskT, zhT, jaT, koT, dvT, tr?.first.orEmpty(), xt, xt2).filter { it.isNotBlank() }
         val dbg = dbgHead + " zh=[$zhT] ja=[$jaT] ko=[$koT] dv=[$dvT]" + (if (tr != null && te == null) " tess=[${tr.first}]/${tr.second}" else "") +
-            (if (xt.isNotEmpty()) " thhebel=[$xt]" else "")
+            (if (xt.isNotEmpty()) " thhebel=[$xt]" else "") + (if (xt2.isNotEmpty()) " arab=[$xt2]" else "")
         return Result(cands, raw, tessSure || latSure || extraSure, dbg = dbg)
     }
 
@@ -357,6 +371,7 @@ class Ocr(private val dir: File) {
         try { paddle.close() } catch (_: Throwable) {}
         try { paddleTh.close() } catch (_: Throwable) {}
         try { paddleEl.close() } catch (_: Throwable) {}
+        try { paddleAr.close() } catch (_: Throwable) {}
         synchronized(this) {
             try { api?.recycle() } catch (_: Throwable) {}; api = null
             try { apiX?.recycle() } catch (_: Throwable) {}; apiX = null

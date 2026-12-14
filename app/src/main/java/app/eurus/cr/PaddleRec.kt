@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
  * Модель (около 8 МБ) и словарь скачиваются один раз при первом запуске. Работает на телефонах (ARM) и эмуляторах (x86).
  * Читает две картинки: исходную строку и строку, обрезанную по тексту (по цвету букв), берёт ту, что увереннее.
  */
-class PaddleRec(private val dir: File, private val lang: String = "eslav") {
+class PaddleRec(private val dir: File, private val lang: String = "eslav", private val rtl: Boolean = false, private val alt: String? = null) {
     private val modelFile get() = File(dir, "rec.onnx")
     private val dictFile get() = File(dir, "dict.txt")
 
@@ -30,36 +30,24 @@ class PaddleRec(private val dir: File, private val lang: String = "eslav") {
     fun ensureFiles() {
         if (ready()) return
         val http = OkHttpClient.Builder().callTimeout(180, TimeUnit.SECONDS).build()
-        val base = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/$lang/"
+        // alt: запасное имя папки на случай, если основное не найдётся
+        val bases = (listOf(lang) + listOfNotNull(alt)).map { "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/$it/" }
         dir.mkdirs()
         for ((name, min) in listOf("dict.txt" to 100L, "rec.onnx" to 1_000_000L)) {
             val f = File(dir, name)
-            if (f.length() > min) continue
-            try {
-                http.newCall(Request.Builder().url(base + name).build()).execute().use { r ->
-                    if (!r.isSuccessful) return@use
-                    val part = File(f.path + ".part")
-                    r.body!!.byteStream().use { inp -> part.outputStream().use { out -> inp.copyTo(out) } }
-                    if (part.length() > min) part.renameTo(f) else part.delete()
-                }
-            } catch (_: Exception) { /* попробуем при следующем запуске */ }
+            for (base in bases) {
+                if (f.length() > min) break
+                try {
+                    http.newCall(Request.Builder().url(base + name).build()).execute().use { r ->
+                        if (!r.isSuccessful) return@use
+                        val part = File(f.path + ".part")
+                        r.body!!.byteStream().use { inp -> part.outputStream().use { out -> inp.copyTo(out) } }
+                        if (part.length() > min) part.renameTo(f) else part.delete()
+                    }
+                } catch (_: Exception) { /* попробуем при следующем запуске */ }
+            }
         }
     }
-
-    @Synchronized private fun open(): OrtSession? {
-        session?.let { return it }
-        if (!ready()) return null
-        return try {
-            val e = OrtEnvironment.getEnvironment()
-            val so = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
-            val s = e.createSession(modelFile.absolutePath, so)
-            env = e; session = s
-            chars = dictFile.readText(Charsets.UTF_8).split("\n").map { it.trimEnd('\r') }.filter { it.isNotEmpty() }
-            s
-        } catch (_: Throwable) { failed = true; null }
-    }
-
-    /** (текст, уверенность 0..100) или null, если модель недоступна. */
     fun read(strip: Bitmap, nickLine: Boolean): Pair<String, Int>? {
         if (open() == null) return null
         val a = run(strip)
@@ -118,7 +106,22 @@ class PaddleRec(private val dir: File, private val lang: String = "eslav") {
         }
         val t = sb.toString().trim()
         if (t.isEmpty()) return null
-        return t to ((sum / cnt) * 100).toInt().coerceIn(0, 100)
+        return (if (rtl) reverseRtl(t) else t) to ((sum / cnt) * 100).toInt().coerceIn(0, 100)
+    }
+    // Модель выдаёт арабский в порядке слева направо. Как в PaddleOCR: куски из латиницы, цифр и знаков остаются целыми, остальное
+    // идёт в обратном порядке.
+    private fun reverseRtl(s: String): String {
+        val parts = ArrayList<String>(); val cur = StringBuilder()
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i); val n = Character.charCount(cp)
+            val ch = s.substring(i, i + n)
+            val keep = cp < 128 && (Character.isLetterOrDigit(cp) || " :*./%+-".indexOf(cp.toChar()) >= 0)
+            if (!keep) { if (cur.isNotEmpty()) { parts.add(cur.toString()); cur.setLength(0) }; parts.add(ch) } else cur.append(ch)
+            i += n
+        }
+        if (cur.isNotEmpty()) parts.add(cur.toString())
+        return parts.reversed().joinToString("")
     }
 
     // Обрезка полоски по самому крупному скоплению «цветных» пикселей текста (отсекает фон и значки справа)

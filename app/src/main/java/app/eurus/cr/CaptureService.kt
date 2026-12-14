@@ -56,6 +56,8 @@ private const val SEARCH_CF_WAIT_MS = 6_000L
 private const val WARM_REFRESH_MS = 20 * 60_000L
 // Потолок поиска от нажатия кнопки: игрока ищем до 8,5 с (не меньше 4 с на сам поиск), колоду добираем ещё 2 с
 private const val SEARCH_BUDGET_MS = 8_500L
+// Если колоду за потолок найти не удалось (сайт недоступен, не хватило времени, сбой сети), поиск идёт сам не дольше 4 минут
+private const val RETRY_MAX_MS = 240_000L
 
 class CaptureService : Service() {
     private lateinit var wm: WindowManager
@@ -80,6 +82,10 @@ class CaptureService : Service() {
     private var doneKey: String? = null
     @Volatile private var cfSkipUntil = 0L
     @Volatile private var searchDeadline = Long.MAX_VALUE // до какого момента ищем игрока в текущем поиске
+    @Volatile private var retryGen = 0          // увеличивается при каждом новом поиске: старые фоновые повторы останавливаются
+    @Volatile private var retryActive = false
+    private class RetryCtx(val nicks: List<String>, val clans: List<String>, val noClan: Boolean, val clanTag: String?)
+    @Volatile private var lastCtx: RetryCtx? = null
     @Volatile private var noClanSearch = false // у игрока нет клана: сайт единственный путь, ждём его до конца потолка
     @Volatile private var warmTs = 0L          // когда пропуск Cloudflare в последний раз подтверждён
     @Volatile private var cfWait = false       // в текущем поиске проверка не прошла за CF_WAIT_MS
@@ -837,8 +843,64 @@ class CaptureService : Service() {
         }
     }
 
+    // Фоновые повторы: поиск идёт сам, пока игрок не найдётся (или не пройдёт RETRY_MAX_MS). Новый поиск по кнопке отменяет повторы.
+    private fun startRetry(c: RetryCtx) {
+        val gen = ++retryGen
+        // отдельный поток: пул распознавания (ioPool) занят чтением кадров нового поиска
+        Thread(Runnable {
+            retryActive = true
+            try {
+                val end = System.currentTimeMillis() + RETRY_MAX_MS
+                var tries = 0
+                while (!destroyed && gen == retryGen && System.currentTimeMillis() < end) {
+                    try { Thread.sleep(if (tries == 0) 1_500L else 2_500L) } catch (_: InterruptedException) { return@Runnable }
+                    if (gen != retryGen || destroyed) return@Runnable
+                    if (!busy.compareAndSet(false, true)) continue
+                    try {
+                        if (gen != retryGen) return@Runnable
+                        tries++
+                        cfHit = false; cfWait = false
+                        val t1 = System.currentTimeMillis()
+                        val sd = t1 + 7_000L
+                        searchDeadline = sd
+                        noClanSearch = c.clans.isEmpty() && c.clanTag == null
+                        val out = try {
+                            api!!.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null) { q, ok -> siteSearch(q, ok) }
+                        } catch (e: Exception) {
+                            val m = e.message ?: ""
+                            if (m.startsWith("API 401") || m.startsWith("API 403")) return@Runnable  // токен или IP не подходят: повторять бессмысленно
+                            continue
+                        }
+                        if (gen != retryGen) return@Runnable
+                        val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
+                        if (out.deck != null) { push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times)); buzz(); return@Runnable }
+                        if (out.choices.isNotEmpty()) {
+                            val arr = JSONArray()
+                            for (ch in out.choices) arr.put(JSONObject().put("n", ch.name).put("c", ch.clan).put("t", ch.tag))
+                            val ro = out.choices.all { it.roster }
+                            push(JSONObject().put("status", "choose").put("nick", c.nicks[0]).put("choices", arr)
+                                .put("roster", ro).put("clan", if (ro) out.choices[0].clan else "").put("diag", out.diag).put("t", times))
+                            return@Runnable
+                        }
+                        if (out.noBattles) return@Runnable  // игрок найден, но у него нет боёв: повторять нечего
+                        if (cfHit && !warming) warmUp()    // сайт просил проверку: заодно пробуем её пройти
+                    } finally { busy.set(false) }
+                }
+                if (gen == retryGen && !destroyed) {
+                    push(JSONObject().put("status", "notfound").put("nick", c.nicks[0]).put("clan", c.clans.firstOrNull() ?: "")
+                        .put("noClan", c.noClan).put("retry", false))
+                    sleepSearch()
+                }
+            } finally { retryActive = false }
+        }).apply { isDaemon = true }.start()
+    }
+
     // Один поиск по нажатию кнопки: кадр -> чтение ника и клана -> поиск игрока -> колода или список вариантов
     private fun scanOnce() {
+        // новый поиск отменяет фоновые повторы и ждёт, пока они отпустят поиск
+        retryGen++
+        if (retryActive) { api?.cancel(); var w = 0; while (busy.get() && w < 40) { Thread.sleep(100); w++ } }
+        lastCtx = null
         if (!busy.compareAndSet(false, true)) return
         try {
             if (!Access.isAllowed(this)) {
@@ -925,6 +987,7 @@ class CaptureService : Service() {
             val sd = maxOf(t0 + SEARCH_BUDGET_MS, System.currentTimeMillis() + 4_000L)
             searchDeadline = sd
             noClanSearch = clans.isEmpty() && clanTag == null
+            lastCtx = RetryCtx(nicks, clans, noClan, clanTag)
             val nicksNow = nicks
             val clansNow = clans
             // клан читался быстро (только латиница) или не прочитан совсем: заново всеми распознавателями, там могут быть иероглифы или кириллица
@@ -955,13 +1018,23 @@ class CaptureService : Service() {
                         .put("diag", out.diag).put("t", times))
                 }
                 // сайт просил проверку: это не «игрока нет», а «сайт временно недоступен»
-                cfHit -> push(JSONObject().put("status", "hint").put("msg", Lang.t("site_busy", nicks[0])))
-                else -> push(JSONObject().put("status", "notfound").put("nick", nicks[0])
-                    .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint)
-                    .put("diag", out.diag).put("t", times))
+                cfHit -> {
+                    push(JSONObject().put("status", "hint").put("msg", Lang.t("site_busy", nicks[0])).put("retry", true))
+                    lastCtx?.let { startRetry(it) }
+                }
+                else -> {
+                    push(JSONObject().put("status", "notfound").put("nick", nicks[0])
+                        .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint)
+                        .put("retry", !out.noBattles).put("diag", out.diag).put("t", times))
+                    if (!out.noBattles) lastCtx?.let { startRetry(it) }
+                }
             }
         } catch (e: Exception) {
-            push(JSONObject().put("status", "error").put("msg", e.message ?: Lang.t("err_generic")))
+            val m = e.message ?: Lang.t("err_generic")
+            // сбой сети или API при уже прочитанном нике: повторяем сами (кроме ошибок токена или IP)
+            val again = lastCtx != null && !m.startsWith("API 401") && !m.startsWith("API 403")
+            push(JSONObject().put("status", "error").put("msg", m).put("retry", again))
+            if (again) lastCtx?.let { startRetry(it) }
         } finally {
             captureOff()
             sleepSearch()
@@ -993,7 +1066,9 @@ class CaptureService : Service() {
             sb.append("nicks=").append(nicks).append(" clans=").append(clans).append(" tag=").append(tag).append(" noClan=").append(noClan).append('\n')
             sb.append("queries=").append(TextUtil.queryVariants(nicks)).append('\n')
             sb.append("result=").append(if (out.deck != null) "deck " + out.deck.optString("player") else "choices " + out.choices.joinToString { it.name })
-                .append(" | ").append(out.diag).append(" | ocr ").append(tOcr).append(" ms, find ").append(tFind).append(" ms\n\n")
+                .append(" | ").append(out.diag).append(" | ocr ").append(tOcr).append(" ms, find ").append(tFind).append(" ms\n")
+            out.deck?.optJSONObject("stats")?.optString("raw")?.let { sb.append("pol: ").append(it).append('\n') }
+            sb.append('\n')
             val old = if (f.exists()) f.readText() else ""
             f.writeText((old + sb).takeLast(6000))
         } catch (_: Throwable) {}

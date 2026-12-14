@@ -40,7 +40,7 @@ body.light .k i{box-shadow:none}
 <script>
 const v=document.getElementById('v');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const D={ru:{go:'ПОИСК',idle:'нажми ПОИСК, когда виден ник соперника',srch:'поиск: ',read:'Прочитано: ',him:'Это он?',nc:'без клана',nf:'не найден:',err:'ошибка: ',tr:'чтение ',tf:'поиск ',s:' с',lg:'Лига ',champ:'Абс. чемпион',wr:'WR ',rec:'Рекорд: ',rost:'Клан «%»: ник не прочитан. Кто это?'},en:{go:'SEARCH',idle:"tap SEARCH when the opponent's nick is visible",srch:'searching: ',read:'Read: ',him:'Is this him?',nc:'no clan',nf:'not found:',err:'error: ',tr:'read ',tf:'search ',s:' s',lg:'League ',champ:'Ult. Champion',wr:'WR ',rec:'Best: ',rost:'Clan "%": nick unreadable. Who is it?'}};
+const D={ru:{go:'ПОИСК',idle:'нажми ПОИСК, когда виден ник соперника',srch:'поиск: ',read:'Прочитано: ',him:'Это он?',nc:'без клана',nf:'не найден:',err:'ошибка: ',tr:'чтение ',tf:'поиск ',s:' с',lg:'Лига ',champ:'Абс. чемпион',wr:'WR ',rec:'Рекорд: ',again:'ищу дальше автоматически…',rost:'Клан «%»: ник не прочитан. Кто это?'},en:{go:'SEARCH',idle:"tap SEARCH when the opponent's nick is visible",srch:'searching: ',read:'Read: ',him:'Is this him?',nc:'no clan',nf:'not found:',err:'error: ',tr:'read ',tf:'search ',s:' s',lg:'League ',champ:'Ult. Champion',wr:'WR ',rec:'Best: ',again:'still searching…',rost:'Clan "%": nick unreadable. Who is it?'}};
 let L=D.ru;
 function setLang(l){L=D[l]||D.ru;document.getElementById('go').textContent=L.go;const i=document.getElementById('idle');if(i)i.textContent=L.idle}
 function setStyle(o){
@@ -58,20 +58,24 @@ function setStyle(o){
 function pl(d){
  const s=d.stats;if(!s)return'';const p=[];
  if(s.league>=10){p.push(L.champ+(s.medals>=0?' 🏅'+s.medals:''))}
- else{if(s.trophies>=0)p.push('🏆'+s.trophies);if(s.league>0)p.push(L.lg+s.league)}
+ else{if(s.trophies>=0)p.push('🏆'+s.trophies);if(s.league>0&&s.league<=7)p.push(L.lg+s.league);if(s.medals>=0)p.push('🏅'+s.medals)}
  if(s.wr>=0)p.push(L.wr+s.wr+'%');
  let out=p.length?'<div class="pl">'+esc(p.join(' · '))+'</div>':'';
- if(s.bestLeague>0)out+='<div class="pl">'+esc(L.rec+(s.bestLeague>=10?L.champ+(s.bestMedals>=0?' 🏅'+s.bestMedals:''):L.lg+s.bestLeague))+'</div>';
+ let rec='';
+ if(s.bestLeague>=10)rec=L.champ+(s.bestMedals>=0?' 🏅'+s.bestMedals:'');
+ else if(s.bestMedals>=0)rec='🏅'+s.bestMedals;
+ else if(s.bestLeague>0&&s.bestLeague<=7)rec=L.lg+s.bestLeague;
+ if(rec)out+='<div class="pl">'+esc(L.rec+rec)+'</div>';
  return out}
 function tmr(s){return s.t?'<div class="tm">'+(s.t.ocr?L.tr+(s.t.ocr/1000).toFixed(1)+L.s+' · ':'')+L.tf+(s.t.find/1000).toFixed(1)+L.s+'</div>':''}
 function dgx(s){return s.diag?'<div class="dg">'+esc(s.diag)+'</div>':''}
 function render(s){
- if(s.status==='hint'){v.innerHTML='<div class="st" style="animation:none">'+esc(s.msg)+'</div>';return}
+ if(s.status==='hint'){v.innerHTML='<div class="st" style="animation:none">'+esc(s.msg)+(s.retry?'<br><small>'+L.again+'</small>':'')+'</div>';return}
  if(s.status==='searching'){v.innerHTML='<div class="st">'+L.srch+esc(s.nick)+'…</div>';return}
  if(s.status==='choose'&&s.roster){v.innerHTML='<div class="dg" style="margin:4px 0 0">'+esc(L.rost.replace('%',s.clan||''))+'</div><div class="rg">'+(s.choices||[]).map(c=>'<button class="rc" onclick="Android.pick(\''+esc(c.t)+'\')">'+esc(c.n||'—')+'</button>').join('')+'</div>'+dgx(s)+tmr(s);return}
  if(s.status==='choose'){v.innerHTML='<div class="dg" style="margin:4px 0 0">'+L.read+esc(s.nick)+'. '+L.him+'</div>'+(s.choices||[]).map(c=>'<button class="ch" onclick="Android.pick(\''+esc(c.t)+'\')">'+esc(c.n||'—')+'<small>'+esc(c.c||L.nc)+' · '+esc(c.t)+'</small></button>').join('')+dgx(s)+tmr(s);return}
- if(s.status==='notfound'){v.innerHTML='<div class="st">'+L.nf+'<br>'+esc(s.nick)+(s.noClan?' · '+L.nc:(s.clan?' / '+esc(s.clan):''))+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+dgx(s)+tmr(s)+'</div>';return}
- if(s.status==='error'){v.innerHTML='<div class="st">'+L.err+esc(s.msg)+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+'</div>';return}
+ if(s.status==='notfound'){v.innerHTML='<div class="st">'+L.nf+'<br>'+esc(s.nick)+(s.noClan?' · '+L.nc:(s.clan?' / '+esc(s.clan):''))+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+(s.retry?'<br><small>'+L.again+'</small>':'')+dgx(s)+tmr(s)+'</div>';return}
+ if(s.status==='error'){v.innerHTML='<div class="st">'+L.err+esc(s.msg)+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+(s.retry?'<br><small>'+L.again+'</small>':'')+'</div>';return}
  if(s.status!=='ok'||!s.deck)return;
  const d=s.deck;
  v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+'</div>'+pl(d)+'<div class="g">'+

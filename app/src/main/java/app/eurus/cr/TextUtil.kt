@@ -88,11 +88,34 @@ object TextUtil {
     }
 
     /** 0..1. Для арабского/иврита учитывает, что OCR мог отдать строку в обратном порядке. fuzzy: учитывать потерянные буквы. */
+    // Арабский письмо без точек и вариантов алифа: OCR их часто теряет или путает, поэтому для сравнения буквы сводятся к «остову»
+    private val AR_FOLD = HashMap<Int, Int>().apply {
+        for ((base, others) in listOf('ا' to "أإآٱ", 'ب' to "تثنيىئ", 'ج' to "حخ", 'د' to "ذ", 'ر' to "ز", 'س' to "ش",
+                'ص' to "ض", 'ط' to "ظ", 'ع' to "غ", 'ف' to "ق", 'ه' to "ة", 'و' to "ؤ"))
+            for (c in others) put(c.code, base.code)
+    }
+    private fun arFold(s: String): String {
+        val sb = StringBuilder()
+        for (cp in cps(s)) { if (cp == 0x640) continue; sb.appendCodePoint(AR_FOLD[cp] ?: cp) }
+        return sb.toString()
+    }
+    fun hasArabic(s: String): Boolean {
+        val n = letterCount(s)
+        return n >= 2 && scriptCount(s, Character.UnicodeScript.ARABIC) * 100 >= n * 60
+    }
     fun sim(a: String, b: String, fuzzy: Boolean = true): Double {
         val x = skeleton(a); val y = skeleton(b)
         var best = simSk(x, y)
         if (fuzzy) best = maxOf(best, fuzzySk(x, y))
-        if (hasRtl(x) || hasRtl(y)) best = maxOf(best, simSk(rev(x), y), simSk(x, rev(y)))
+        if (hasRtl(x) || hasRtl(y)) {
+            best = maxOf(best, simSk(rev(x), y), simSk(x, rev(y)))
+            val fx = arFold(x); val fy = arFold(y)
+            if (fx != x || fy != y) {
+                var f = maxOf(simSk(fx, fy), simSk(rev(fx), fy), simSk(fx, rev(fy)))
+                if (fuzzy) f = maxOf(f, fuzzySk(fx, fy))
+                best = maxOf(best, f - 0.06)
+            }
+        }
         return best
     }
 
