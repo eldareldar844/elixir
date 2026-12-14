@@ -80,6 +80,7 @@ class CaptureService : Service() {
     private var doneKey: String? = null
     @Volatile private var cfSkipUntil = 0L
     @Volatile private var searchDeadline = Long.MAX_VALUE // до какого момента ищем игрока в текущем поиске
+    @Volatile private var noClanSearch = false // у игрока нет клана: сайт единственный путь, ждём его до конца потолка
     @Volatile private var warmTs = 0L          // когда пропуск Cloudflare в последний раз подтверждён
     @Volatile private var cfWait = false       // в текущем поиске проверка не прошла за CF_WAIT_MS
     @Volatile private var warming = false      // идёт прогрев: проверка Cloudflare в фоне
@@ -153,7 +154,6 @@ class CaptureService : Service() {
 
     // ---------- окно оверлея: размер, прозрачность, тема, цвет, значок в свёрнутом виде ----------
     private var ovLp: WindowManager.LayoutParams? = null
-    private var ovHandle: View? = null
     private var ovMini: EdgeTab? = null
     private var ovCollapsed = false
     private var ovRight = false        // свёрнутая полоска у правого края (иначе у левого)
@@ -181,9 +181,8 @@ class CaptureService : Service() {
         ovMini?.layoutParams = LinearLayout.LayoutParams(tabW, tabH)
         ovMini?.setColor(acc)
         ovMini?.right = ovRight
-        ovHandle?.setBackgroundColor((acc and 0xFFFFFF) or 0x66000000)
         if (ovCollapsed) { lp.width = tabW; lp.height = WindowManager.LayoutParams.WRAP_CONTENT }
-        else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (244 * dm.density * sc).toInt() }
+        else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (230 * dm.density * sc).toInt() }
         val h = if (ovCollapsed) tabH else lp.height
         lp.x = lp.x.coerceIn(0, maxOf(0, dm.widthPixels - lp.width))
         // свёрнутая полоска и только что развёрнутое окно прижаты к своему краю
@@ -196,7 +195,6 @@ class CaptureService : Service() {
     private fun applyCollapsed(c: Boolean) {
         if (!c && ovCollapsed) ovToEdge = true
         ovCollapsed = c
-        ovHandle?.visibility = if (c) View.GONE else View.VISIBLE
         web?.visibility = if (c) View.GONE else View.VISIBLE
         ovMini?.visibility = if (c) View.VISIBLE else View.GONE
         applyStyle()
@@ -220,10 +218,6 @@ class CaptureService : Service() {
         fun dp(x: Int) = (x * d).toInt()
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         ovRight = prefs.getBoolean("o_right", false)
-        val handle = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(14))
-        }
-        ovHandle = handle
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
@@ -273,36 +267,45 @@ class CaptureService : Service() {
         // свёрнутое окно: тонкая полоска у края экрана, вытаскивается свайпом внутрь
         val mini = EdgeTab(this).apply { visibility = View.GONE }
         ovMini = mini
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(handle); addView(w); addView(mini) }
         val lp = WindowManager.LayoutParams(
-            dp(220), dp(244), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            dp(220), dp(230), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = prefs.getInt("ox", dp(8)); y = prefs.getInt("oy", dp(150)) }
         ovLp = lp
-        // перетаскивание за полоску или значок; короткое нажатие сворачивает / разворачивает; положение запоминается
-        fun drag(v: View, onTap: () -> Unit, onDrop: (() -> Unit)? = null) {
-            var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false
-            v.setOnTouchListener { _, e ->
-                when (e.action) {
-                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y; moved = false }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (Math.abs(e.rawX - sx) > 12 || Math.abs(e.rawY - sy) > 12) moved = true
-                        if (moved) { lp.x = ox + (e.rawX - sx).toInt(); lp.y = oy + (e.rawY - sy).toInt(); wm.updateViewLayout(col, lp) }
+        // Окно двигается свайпом за любое место: короткое нажатие (в том числе «ПОИСК») доходит до страницы как обычно,
+        // а когда палец сдвинулся больше чем на 10 dp, окно перехватывает жест и едет за пальцем. Положение запоминается.
+        // Утащить окно за левый или правый край: оно свернётся в полоску с той стороны.
+        val svc = this
+        val col = object : LinearLayout(svc) {
+            private var sx = 0f; private var sy = 0f; private var ox = 0; private var oy = 0; private var dragging = false
+            override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+                if (ovCollapsed) return false
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y; dragging = false }
+                    MotionEvent.ACTION_MOVE -> if (!dragging && (Math.abs(e.rawX - sx) > dp(10) || Math.abs(e.rawY - sy) > dp(10))) dragging = true
+                }
+                return dragging
+            }
+            override fun onTouchEvent(e: MotionEvent): Boolean {
+                when (e.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> if (dragging) {
+                        lp.x = ox + (e.rawX - sx).toInt(); lp.y = oy + (e.rawY - sy).toInt()
+                        try { wm.updateViewLayout(this, lp) } catch (_: Exception) {}
                     }
-                    MotionEvent.ACTION_UP -> {
-                        if (moved) { prefs.edit().putInt("ox", lp.x).putInt("oy", lp.y).apply(); onDrop?.invoke() } else onTap()
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (dragging) {
+                        dragging = false
+                        prefs.edit().putInt("ox", lp.x).putInt("oy", lp.y).apply()
+                        val sw = resources.displayMetrics.widthPixels
+                        if (lp.x < -dp(40)) setCollapsed(true, false)
+                        else if (lp.x + lp.width > sw + dp(40)) setCollapsed(true, true)
                     }
                 }
-                true
+                return true
             }
         }
-        // окно можно утащить за левый или правый край: оно свернётся в полоску с той стороны
-        drag(handle, { setCollapsed(true) }) {
-            val sw = resources.displayMetrics.widthPixels
-            if (lp.x < -dp(40)) setCollapsed(true, false)
-            else if (lp.x + lp.width > sw + dp(40)) setCollapsed(true, true)
-        }
+        col.orientation = LinearLayout.VERTICAL
+        col.addView(w); col.addView(mini)
         // полоска: свайп от края внутрь разворачивает окно, вертикальное движение двигает полоску вдоль края; простое касание ничего не делает
         run {
             var sx = 0f; var sy = 0f; var oy = 0; var mode = 0
@@ -500,7 +503,10 @@ class CaptureService : Service() {
     private fun fetchSearchText(nick: String): String? {
         val start = System.currentTimeMillis()
         // идёт прогрев: страница уже проходит проверку, её не перезагружаем, а ждём (недолго: поиск ограничен по времени)
-        while (warming && System.currentTimeMillis() - start < SEARCH_CF_WAIT_MS && System.currentTimeMillis() < searchDeadline) Thread.sleep(100)
+        // без клана сайт ждём дольше (до потолка поиска минус запас на запасной поиск по топу), с кланом он только дополнение
+        val waitMs = if (noClanSearch) 8_500L else SEARCH_CF_WAIT_MS
+        val cap = if (noClanSearch) searchDeadline - 1_200L else searchDeadline
+        while (warming && System.currentTimeMillis() - start < waitMs && System.currentTimeMillis() < cap) Thread.sleep(100)
         if (warming && !hasClearance()) {
             cfWait = true; cfHit = true; cfSkipUntil = System.currentTimeMillis() + 8_000
             return null
@@ -509,7 +515,7 @@ class CaptureService : Service() {
         loadGen++
         val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
         main.post { searchWin(true); searchWeb?.onResume(); searchWeb?.loadUrl(url) }
-        val end = minOf(System.currentTimeMillis() + SEARCH_CF_WAIT_MS, searchDeadline)
+        val end = minOf(System.currentTimeMillis() + waitMs, cap)
         var sawCf = false
         while (System.currentTimeMillis() < end) {
             Thread.sleep(250)
@@ -735,11 +741,48 @@ class CaptureService : Service() {
         val noBadge = badgeEmpty(bmp, sw, sh)
         bmp.recycle()
         // Верхняя половина области = ник, нижняя = клан («Не в клане» у игрока без клана)
-        val half = (crop.height / 2).coerceAtLeast(1)
+        val half = splitRow(crop).coerceIn(1, maxOf(1, crop.height - 1))
         val nickStrip = Bitmap.createBitmap(crop, 0, 0, crop.width, half)
         val clanStrip = Bitmap.createBitmap(crop, 0, half, crop.width, (crop.height - half).coerceAtLeast(1))
         crop.recycle()
         return Frame(nickStrip, clanStrip, noBadge)
+    }
+
+    // Строка, по которой область делится на ник (сверху) и клан (снизу): середина самой широкой «пустой» полосы между двумя строками текста.
+    // Пустая строка = почти нет тёмных пикселей (у обоих текстов есть тёмная обводка). Полоса должна иметь текст и выше, и ниже.
+    // Если такой полосы нет (например, тёмный фон), делим пополам, как раньше.
+    private fun splitRow(crop: Bitmap): Int {
+        val w = crop.width; val h = crop.height
+        val fallback = (h / 2).coerceAtLeast(1)
+        if (h < 16 || w < 16) return fallback
+        val px = IntArray(w * h)
+        crop.getPixels(px, 0, w, 0, 0, w, h)
+        val cnt = IntArray(h)
+        for (yy in 0 until h) {
+            var n = 0; var x = 0
+            while (x < w) {
+                val c = px[yy * w + x]
+                if (maxOf(c shr 16 and 255, c shr 8 and 255, c and 255) < 51) n++
+                x += 2
+            }
+            cnt[yy] = n
+        }
+        val thr = maxOf(2, w / 200)
+        var firstText = -1; var lastText = -1
+        for (yy in 0 until h) if (cnt[yy] > thr) { if (firstText < 0) firstText = yy; lastText = yy }
+        if (firstText < 0) return fallback
+        val lo = (h * 0.25f).toInt(); val hi = (h * 0.78f).toInt()
+        var bestLen = 0; var bestMid = -1
+        var y = lo
+        while (y < hi) {
+            if (cnt[y] <= thr) {
+                val s0 = y
+                while (y < hi && cnt[y] <= thr) y++
+                // полоса годится, если выше неё есть текст ника, а ниже текст клана
+                if (firstText < s0 && lastText >= y && y - s0 > bestLen) { bestLen = y - s0; bestMid = (s0 + y - 1) / 2 }
+            } else y++
+        }
+        return if (bestLen >= 3 && bestMid in 1 until h) bestMid else fallback
     }
 
     // Объединяет варианты из нескольких кадров: чаще встречающиеся выше, при равенстве сохраняется исходный порядок
@@ -818,10 +861,13 @@ class CaptureService : Service() {
                     if (attempt == 0) { saveDbg(fr.nick, "eurus_nick_$t0.png"); saveDbg(fr.clan, "eurus_clan_$t0.png") }
                 }
                 fr.nick.recycle(); if (!clanLate) fr.clan.recycle() // если распознаватель ещё читает полоску клана, её не трогаем
+                // повторный кадр дал те же варианты, что и предыдущий: ещё один ничего не изменит
+                val same = attempt > 0 && nickLists.isNotEmpty() &&
+                    nickR.candidates.map { TextUtil.skeleton(it) } == nickLists.last().map { TextUtil.skeleton(it) }
                 nickLists.add(nickR.candidates)
                 if (nickR.fast) fastNick = true
                 if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw) }
-                if (nickR.sure) break
+                if (nickR.sure || same) break
                 Thread.sleep(200)
             }
             // Клан есть, если прочитан осмысленный текст (и это не «Не в клане»). Значок решает, только когда текст не читается.
@@ -846,6 +892,7 @@ class CaptureService : Service() {
             // всеми распознавателями идёт параллельно поиску и подключается, только если игрок не найден.
             val sd = maxOf(t0 + SEARCH_BUDGET_MS, System.currentTimeMillis() + 4_000L)
             searchDeadline = sd
+            noClanSearch = clans.isEmpty() && clanTag == null
             val nicksNow = nicks
             val moreF = if (fastNick) ioPool.submit(java.util.concurrent.Callable<List<String>> { rereadNick(nicksNow) }) else null
             val out = api!!.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF) { q, ok -> siteSearch(q, ok) }

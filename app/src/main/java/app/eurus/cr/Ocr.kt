@@ -203,14 +203,23 @@ class Ocr(private val dir: File) {
         val maskBmp = colorMask(strip, nickLine)
         val maskTask = latin.process(InputImage.fromBitmap(maskBmp, 0))
         val lat = await(latTask)
-        val maskT = await(maskTask)
+        val maskFirst = await(maskTask)
+        var maskT = maskFirst
         maskBmp.recycle()
+        // Белый ник: цветная маска его не видит. Второй взгляд по маске белых букв (как у строки клана):
+        // даёт ещё один вариант ника для поиска. На решение «чтение уверенное» не влияет, поэтому скорость та же.
+        if (nickLine && maskFirst.isBlank()) {
+            val wm = colorMask(strip, false)
+            val w = await(latin.process(InputImage.fromBitmap(wm, 0)))
+            wm.recycle()
+            if (TextUtil.isCleanLatin(w) && TextUtil.plausible(w)) maskT = w
+        }
 
         val latOk = TextUtil.isCleanLatin(lat) && TextUtil.plausible(lat)
         val maskOk = TextUtil.isCleanLatin(maskT) && TextUtil.plausible(maskT)
         // обе картинки дали примерно одно и то же = латиница уверенная
         val agree = latOk && maskOk && TextUtil.sim(lat, maskT) >= 0.75
-        val latSure = latOk && TextUtil.core(lat).length >= 3 && (maskT.isBlank() || agree)
+        val latSure = latOk && TextUtil.core(lat).length >= 3 && (maskFirst.isBlank() || agree)
 
         // Строку клана Tesseract читает всегда: латинский распознаватель любит выдавать кириллицу за латиницу
         // («PyccKne» вместо «Русские»). Если чисто кириллический результат Tesseract похож на латинский по скелету букв,
