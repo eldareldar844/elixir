@@ -11,11 +11,11 @@ import java.nio.FloatBuffer
 import java.util.concurrent.TimeUnit
 
 /**
- * Распознавание строки моделью PP-OCRv5 (восточнославянская: русский, украинский, белорусский + латиница) через ONNX Runtime.
+ * Распознавание строки моделью PP-OCRv5 через ONNX Runtime. lang: eslav (русский, украинский, белорусский + латиница), thai, greek.
  * Модель (около 8 МБ) и словарь скачиваются один раз при первом запуске. Работает на телефонах (ARM) и эмуляторах (x86).
  * Читает две картинки: исходную строку и строку, обрезанную по тексту (по цвету букв), берёт ту, что увереннее.
  */
-class PaddleRec(private val dir: File) {
+class PaddleRec(private val dir: File, private val lang: String = "eslav") {
     private val modelFile get() = File(dir, "rec.onnx")
     private val dictFile get() = File(dir, "dict.txt")
 
@@ -30,7 +30,7 @@ class PaddleRec(private val dir: File) {
     fun ensureFiles() {
         if (ready()) return
         val http = OkHttpClient.Builder().callTimeout(180, TimeUnit.SECONDS).build()
-        val base = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/eslav/"
+        val base = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/languages/$lang/"
         dir.mkdirs()
         for ((name, min) in listOf("dict.txt" to 100L, "rec.onnx" to 1_000_000L)) {
             val f = File(dir, name)

@@ -815,14 +815,26 @@ class CaptureService : Service() {
         return first.keys.sortedByDescending { count[it] ?: 0 }.map { first[it].orEmpty() }.take(6)
     }
 
-    // Полное чтение ника всеми распознавателями по свежему кадру. Возвращает только варианты, которых ещё нет в known.
-    private fun rereadNick(known: List<String>): List<String> {
-        val fr = grabStrips() ?: return emptyList()
-        return try {
-            val r = ocr.read(fr.nick, true, true, true)
-            val have = known.map { TextUtil.skeleton(it) }.toSet()
-            r.candidates.filter { TextUtil.skeleton(it) !in have }
-        } finally { fr.nick.recycle(); fr.clan.recycle() }
+    // Полное чтение ника и/или клана всеми распознавателями по свежему кадру (латиница, китайский, японский, корейский, деванагари,
+    // кириллица, арабский). Возвращает только варианты, которых ещё нет в known*. Ник и клан читаются параллельно.
+    private fun rereadAll(knownNicks: List<String>, knownClans: List<String>, doNick: Boolean, doClan: Boolean): ApiClient.Extra {
+        val fr = grabStrips() ?: return ApiClient.Extra(emptyList(), emptyList())
+        var clanDone = true
+        try {
+            val cf = if (doClan) ioPool.submit(java.util.concurrent.Callable<List<String>> { ocr.read(fr.clan, true, false, true).candidates }) else null
+            val nicks = if (doNick) {
+                val have = knownNicks.map { TextUtil.skeleton(it) }.toSet()
+                ocr.read(fr.nick, true, true, true).candidates.filter { TextUtil.skeleton(it) !in have }
+            } else emptyList()
+            val clans = try {
+                val have = knownClans.map { TextUtil.skeleton(it) }.toSet()
+                cf?.get(6, TimeUnit.SECONDS)?.filter { TextUtil.skeleton(it) !in have && !TextUtil.isNoClan(listOf(it)) } ?: emptyList()
+            } catch (_: Exception) { clanDone = false; emptyList<String>() }
+            return ApiClient.Extra(nicks, clans)
+        } finally {
+            fr.nick.recycle()
+            if (clanDone) fr.clan.recycle() // если клан ещё читается, полоску не трогаем
+        }
     }
 
     // Один поиск по нажатию кнопки: кадр -> чтение ника и клана -> поиск игрока -> колода или список вариантов
@@ -850,6 +862,7 @@ class CaptureService : Service() {
             var gotFrame = false
             var fastNick = false
             var prevRaw: Set<String>? = null
+            var fastClan = false
             val dbgOn = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
             val dbg = StringBuilder()
             // До трёх кадров: следующий берём, только если ник прочитан неуверенно
@@ -885,7 +898,7 @@ class CaptureService : Service() {
                 prevRaw = rawSk
                 nickLists.add(nickR.candidates)
                 if (nickR.fast) fastNick = true
-                if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw) }
+                if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw); if (clanR.fast) fastClan = true }
                 if (nickR.sure || same) break
                 Thread.sleep(200)
             }
@@ -913,7 +926,10 @@ class CaptureService : Service() {
             searchDeadline = sd
             noClanSearch = clans.isEmpty() && clanTag == null
             val nicksNow = nicks
-            val moreF = if (fastNick) ioPool.submit(java.util.concurrent.Callable<List<String>> { rereadNick(nicksNow) }) else null
+            val clansNow = clans
+            // клан читался быстро (только латиница) или не прочитан совсем: заново всеми распознавателями, там могут быть иероглифы или кириллица
+            val doClan = !noClan && clanTag == null && (fastClan || clans.isEmpty())
+            val moreF = if (fastNick || doClan) ioPool.submit(java.util.concurrent.Callable<ApiClient.Extra> { rereadAll(nicksNow, clansNow, fastNick, doClan) }) else null
             val out = api!!.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF) { q, ok -> siteSearch(q, ok) }
             moreF?.cancel(false)
             if (out.nicksUsed.isNotEmpty()) nicks = out.nicksUsed

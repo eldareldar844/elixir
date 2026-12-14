@@ -21,6 +21,8 @@ class ApiClient(private val token: String) {
     // roster = участник клана из списка «кто из них?» (ник не прочитан), а не вариант по сходству имени
     class Choice(val name: String, val clan: String, val tag: String, val score: Double, val roster: Boolean = false)
     /** deck != null: игрок найден. Иначе choices (до 4 вариантов) и diag (что происходило при поиске). */
+    /** Варианты ника и клана, прочитанные заново всеми распознавателями (готовятся параллельно первому поиску). */
+    class Extra(val nicks: List<String>, val clans: List<String>)
     class Outcome(val deck: JSONObject?, val choices: List<Choice>, val diag: String, val cf: Boolean = false,
                   /** Если игрока нашли по перечитанному нику: какие варианты ника использовались (иначе пусто). */
                   val nicksUsed: List<String> = emptyList())
@@ -104,7 +106,7 @@ class ApiClient(private val token: String) {
             val out = ArrayList<Pair<Double, JSONObject>>()
             for (i in 0 until items.length()) {
                 val c = items.getJSONObject(i)
-                val cs = TextUtil.sim(c.getString("name"), clan)
+                val cs = TextUtil.clanSim(c.getString("name"), clan)
                 if (cs >= thr) out.add(cs to c)
             }
             return out
@@ -184,7 +186,9 @@ class ApiClient(private val token: String) {
                 for (n in nicks) {
                     val s = TextUtil.sim(m.name, n)
                     if (s > top) top = s
-                    if (s >= TextUtil.threshold(n, 0.7) && s > best) { best = s; bestTag = m.tag }
+                    // название клана совпало не точно: игрок оттуда засчитывается, только если и ник почти совпал
+                    val need = if (m.strong) TextUtil.threshold(n, 0.7) else maxOf(TextUtil.threshold(n, 0.7), 0.82)
+                    if (s >= need && s > best) { best = s; bestTag = m.tag }
                 }
                 // игрок из клана с непохожим названием показываем, только если ник почти совпал
                 if (top >= 0.55 && (m.strong || top >= 0.75)) scored.add(top to m)
@@ -469,7 +473,7 @@ class ApiClient(private val token: String) {
                         if (hit.tag != null) winner.compareAndSet(null, hit.tag) else choices.addAll(hit.choices)
                     } else diag.add(Lang.t("d_tag", clanTag, 0))
                 }
-                if (winner.get() == null) for (c in clans.take(2)) {
+                if (winner.get() == null) for (c in clans.take(3)) {
                     val hit = scanClans(nicks, clanCandidates(c))
                     diag.add(Lang.t("d_clan", c.take(14), hit.clans, hit.members))
                     if (hit.tag != null) { winner.compareAndSet(null, hit.tag); break }
@@ -545,7 +549,7 @@ class ApiClient(private val token: String) {
      * игрок не найден и время осталось, поиск повторяется с ними в том же вызове.
      */
     fun lookup(nicks: List<String>, clans: List<String>, noClan: Boolean, clanTag: String?,
-               searchDeadline: Long, finalDeadline: Long, more: Future<List<String>>?,
+               searchDeadline: Long, finalDeadline: Long, more: Future<Extra>?,
                site: (List<String>, (List<SitePlayer>) -> Boolean) -> SiteOut?): Outcome {
         hardDeadline = finalDeadline
         val ckey = cacheKey(nicks, clans)
@@ -562,13 +566,14 @@ class ApiClient(private val token: String) {
         if (tag == null && more != null) {
             val left = searchDeadline - System.currentTimeMillis()
             if (left > 2500) {
-                val extra = try { more.get(minOf(left - 2000, 2000L), TimeUnit.MILLISECONDS) } catch (_: Exception) { emptyList<String>() }
-                if (extra.isNotEmpty()) {
-                    val all = (extra + nicks).take(4)
-                    val r2 = round(all, clans, noClan, clanTag, searchDeadline, site)
+                val extra = try { more.get(minOf(left - 2000, 2500L), TimeUnit.MILLISECONDS) } catch (_: Exception) { null }
+                if (extra != null && (extra.nicks.isNotEmpty() || extra.clans.isNotEmpty())) {
+                    val allN = (extra.nicks + nicks).take(4)
+                    val allC = if (noClan) clans else (extra.clans + clans).distinctBy { TextUtil.skeleton(it) }.take(3)
+                    val r2 = round(allN, allC, noClan, clanTag, searchDeadline, site)
                     diag = diag + r2.diag
                     cf = cf || r2.cf
-                    if (r2.tag != null || r2.choices.isNotEmpty()) { tag = r2.tag; found = r2.choices; used = all }
+                    if (r2.tag != null || r2.choices.isNotEmpty()) { tag = r2.tag; found = r2.choices; used = allN }
                 }
             }
         }

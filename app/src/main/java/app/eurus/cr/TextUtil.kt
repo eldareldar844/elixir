@@ -118,6 +118,11 @@ object TextUtil {
         return letters.isNotEmpty() && letters.all { Character.UnicodeScript.of(it) == sc }
     }
 
+    /** Тайский, иврит или греческий: основная часть букв (их читает только дополнительный проход Tesseract). */
+    fun hasThaiHebGreek(s: String): Boolean {
+        val n = letterCount(s)
+        return n >= 2 && scriptCount(s, Character.UnicodeScript.THAI, Character.UnicodeScript.HEBREW, Character.UnicodeScript.GREEK) * 100 >= n * 60
+    }
     fun hasCyrArab(s: String) = scriptCount(s, Character.UnicodeScript.CYRILLIC, Character.UnicodeScript.ARABIC) >= 2
 
     private fun isLatinLike(s: String): Boolean =
@@ -131,6 +136,25 @@ object TextUtil {
     }
 
     /** Два разных нелатинских алфавита в одной строке (хангыль+иероглифы и т.п.) = мусор распознавателя. Китайские иероглифы вместе с кана нормальны. */
+    private fun scriptFam(cp: Int): String {
+        val sc = Character.UnicodeScript.of(cp)
+        return if (sc == Character.UnicodeScript.HIRAGANA || sc == Character.UnicodeScript.KATAKANA || sc == Character.UnicodeScript.HAN) "ja" else sc.name
+    }
+    /**
+     * Сходство названия клана из API с прочитанным. Если прочитана только часть алфавитов (например, латиница, а иероглифы в названии
+     * не прочитаны), сравниваем ещё и с той частью названия, что записана прочитанными алфавитами.
+     */
+    fun clanSim(apiName: String, read: String): Double {
+        val full = sim(apiName, read)
+        val fam = HashSet<String>()
+        read.codePoints().forEach { cp -> if (Character.isLetter(cp)) fam.add(scriptFam(cp)) }
+        if (fam.isEmpty()) return full
+        val sb = StringBuilder()
+        apiName.codePoints().forEach { cp -> if (!Character.isLetter(cp) || scriptFam(cp) in fam) sb.appendCodePoint(cp) }
+        val proj = sb.toString().trim()
+        if (core(proj).length < 3 || proj == apiName) return full
+        return maxOf(full, sim(proj, read) - 0.05)
+    }
     fun mixedScripts(s: String): Boolean {
         val fam = HashSet<String>()
         for (cp in cps(s)) {
@@ -238,7 +262,10 @@ object TextUtil {
         val n = Normalizer.normalize(stripMarks(s), Normalizer.Form.NFKC)
         val sb = StringBuilder(); var space = true
         for (cp in cps(n)) {
-            if (Character.isLetterOrDigit(cp)) { sb.appendCodePoint(cp); space = false }
+            val t = Character.getType(cp)
+            // знаки, стоящие при букве (тайские гласные и тона, матры деванагари), остаются в слове, иначе оно распадётся на куски
+            val mark = !space && (t == Character.NON_SPACING_MARK.toInt() || t == Character.COMBINING_SPACING_MARK.toInt())
+            if (Character.isLetterOrDigit(cp) || mark) { sb.appendCodePoint(cp); space = false }
             else if (!space) { sb.append(' '); space = true }
         }
         val q = sb.toString().trim()
