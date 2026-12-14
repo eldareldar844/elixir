@@ -48,6 +48,24 @@ class PaddleRec(private val dir: File, private val lang: String = "eslav", priva
             }
         }
     }
+    @Synchronized
+    private fun open(): OrtSession? {
+        session?.let { return it }
+        if (failed || !ready()) return null
+        return try {
+            chars = dictFile.readLines(Charsets.UTF_8).filter { it.isNotEmpty() }
+            val e = OrtEnvironment.getEnvironment()
+            val opts = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
+            val s = e.createSession(modelFile.absolutePath, opts)
+            env = e
+            session = s
+            s
+        } catch (_: Throwable) {
+            failed = true
+            null
+        }
+    }
+
     fun read(strip: Bitmap, nickLine: Boolean): Pair<String, Int>? {
         if (open() == null) return null
         val a = run(strip)
