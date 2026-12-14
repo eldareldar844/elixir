@@ -48,7 +48,14 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 // Сколько ждём, пока Cloudflare на royaleapi.com пропустит скрытое окно (проверка обычно идёт 5-10 секунд)
+// (это ожидание для фонового прогрева; во время самого поиска ждём меньше, см. SEARCH_CF_WAIT_MS)
 private const val CF_WAIT_MS = 20_000L
+// Во время поиска проверку Cloudflare ждём недолго: дальше поиск идёт без сайта
+private const val SEARCH_CF_WAIT_MS = 6_000L
+// Пропуск Cloudflare подтверждаем заново, если прошло больше 20 минут (пока оверлей открыт)
+private const val WARM_REFRESH_MS = 20 * 60_000L
+// Потолок поиска от нажатия кнопки: игрока ищем до 8,5 с (не меньше 4 с на сам поиск), колоду добираем ещё 2 с
+private const val SEARCH_BUDGET_MS = 8_500L
 
 class CaptureService : Service() {
     private lateinit var wm: WindowManager
@@ -72,6 +79,8 @@ class CaptureService : Service() {
     private var emptyTicks = 0
     private var doneKey: String? = null
     @Volatile private var cfSkipUntil = 0L
+    @Volatile private var searchDeadline = Long.MAX_VALUE // до какого момента ищем игрока в текущем поиске
+    @Volatile private var warmTs = 0L          // когда пропуск Cloudflare в последний раз подтверждён
     @Volatile private var cfWait = false       // в текущем поиске проверка не прошла за CF_WAIT_MS
     @Volatile private var warming = false      // идёт прогрев: проверка Cloudflare в фоне
     @Volatile private var loadGen = 0          // счётчик загрузок страницы поиска (чтобы не усыпить окно, пока оно нужно)
@@ -107,6 +116,7 @@ class CaptureService : Service() {
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         prefs.registerOnSharedPreferenceChangeListener(langListener)
         api = ApiClient(prefs.getString("token", "") ?: "")
+        warmTs = prefs.getLong("warm_ts", 0L)
         prefs.getString("region", null)?.split(",")?.mapNotNull { it.trim().toFloatOrNull() }
             ?.takeIf { it.size == 4 }?.let { region = it.toFloatArray() }
         @Suppress("DEPRECATION")
@@ -119,7 +129,8 @@ class CaptureService : Service() {
             main.postDelayed({ push(JSONObject().put("status", "hint")
                 .put("msg", Lang.t("hint_first"))) }, 1500)
         }
-        Thread { try { ocr.ensureTessData() } catch (_: Throwable) {} }.start() // словари кириллицы/арабского, один раз
+        // словари кириллицы/арабского (один раз), затем модели распознавания загружаем заранее, чтобы первый поиск не ждал их запуска
+        Thread { try { ocr.ensureTessData() } catch (_: Throwable) {}; try { ocr.warm() } catch (_: Throwable) {} }.start()
         Thread { try { IconCache.prefetchIfDue(this, { api?.cardIconUrls() ?: emptyList() }, { destroyed }) } catch (_: Throwable) {} }
             .apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start() // иконки всех карт, раз в неделю и только не на мобильном трафике
         } catch (e: Throwable) {
@@ -441,6 +452,7 @@ class CaptureService : Service() {
                     if (!o.optBoolean("cf") && o.optBoolean("ok")) {
                         cfSkipUntil = 0L
                         try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                        markWarm()
                         break
                     }
                 }
@@ -452,12 +464,19 @@ class CaptureService : Service() {
         }.start()
     }
 
-    // Раз в 5 минут: если пропуска нет (первый запуск или он истёк), а приложение не занято, прогреваем сайт
+    private fun markWarm() {
+        warmTs = System.currentTimeMillis()
+        try { getSharedPreferences("eurus", MODE_PRIVATE).edit().putLong("warm_ts", warmTs).apply() } catch (_: Throwable) {}
+    }
+
+    // Раз в 4 минуты, пока оверлей открыт: греем соединение с API-прокси (чтобы первый запрос не тратил время на TLS)
+    // и, если приложение не занято, обновляем пропуск Cloudflare (его нет или он подтверждён больше 20 минут назад)
     private val warmTick = object : Runnable {
         override fun run() {
             if (destroyed) return
-            if (!busy.get() && !warming && !hasClearance()) warmUp()
-            main.postDelayed(this, 5 * 60_000L)
+            Thread { try { api?.warm() } catch (_: Throwable) {} }.apply { isDaemon = true }.start()
+            if (!busy.get() && !warming && (!hasClearance() || System.currentTimeMillis() - warmTs > WARM_REFRESH_MS)) warmUp()
+            main.postDelayed(this, 4 * 60_000L)
         }
     }
 
@@ -480,9 +499,9 @@ class CaptureService : Service() {
     // Результатами считается только страница с игроками или фразой «possible matches», проверка Cloudflare на русском тоже не результат.
     private fun fetchSearchText(nick: String): String? {
         val start = System.currentTimeMillis()
-        // идёт прогрев: страница уже проходит проверку, её не перезагружаем, а ждём
-        while (warming && System.currentTimeMillis() - start < CF_WAIT_MS) Thread.sleep(200)
-        if (System.currentTimeMillis() - start >= CF_WAIT_MS && !hasClearance()) {
+        // идёт прогрев: страница уже проходит проверку, её не перезагружаем, а ждём (недолго: поиск ограничен по времени)
+        while (warming && System.currentTimeMillis() - start < SEARCH_CF_WAIT_MS && System.currentTimeMillis() < searchDeadline) Thread.sleep(100)
+        if (warming && !hasClearance()) {
             cfWait = true; cfHit = true; cfSkipUntil = System.currentTimeMillis() + 8_000
             return null
         }
@@ -490,10 +509,10 @@ class CaptureService : Service() {
         loadGen++
         val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
         main.post { searchWin(true); searchWeb?.onResume(); searchWeb?.loadUrl(url) }
-        val end = maxOf(start + CF_WAIT_MS, System.currentTimeMillis() + 6_000)
+        val end = minOf(System.currentTimeMillis() + SEARCH_CF_WAIT_MS, searchDeadline)
         var sawCf = false
         while (System.currentTimeMillis() < end) {
-            Thread.sleep(500)
+            Thread.sleep(250)
             if (searchLoaded == null) continue
             val box = LinkedBlockingQueue<String>()
             main.post { searchWeb?.evaluateJavascript(PAGE_JS) { box.offer(it ?: "") } }
@@ -503,6 +522,7 @@ class CaptureService : Service() {
             if (o.optBoolean("cf")) { sawCf = true; continue }   // проверка идёт: ждём, она проходит сама
             if (o.optBoolean("ok") && q == nick) {
                 if (sawCf) { cfSkipUntil = 0L; try { CookieManager.getInstance().flush() } catch (_: Throwable) {} }
+                markWarm()
                 return o.optString("txt")
             }
         }
@@ -521,6 +541,7 @@ class CaptureService : Service() {
     private fun siteSearch(queries: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
         if (queries.isEmpty()) return null
         if (System.currentTimeMillis() < cfSkipUntil) { cfHit = true; return null } // сайт просил проверку: не ждём впустую
+        if (System.currentTimeMillis() >= searchDeadline) return null
         val firstText = fetchSearchText(queries[0]) ?: return null
         val firstPlayers = ApiClient.parseSearchText(firstText)
         if (firstPlayers.isNotEmpty() && confident(firstPlayers))
@@ -539,7 +560,7 @@ class CaptureService : Service() {
                 }
             }
         }
-        val end = System.currentTimeMillis() + 9_000
+        val end = minOf(System.currentTimeMillis() + 5_000, searchDeadline)
         var answered = 0; var early = false; var finished = false
         while (!finished && !early) {
             val left = end - System.currentTimeMillis()
@@ -734,6 +755,16 @@ class CaptureService : Service() {
         return first.keys.sortedByDescending { count[it] ?: 0 }.map { first[it].orEmpty() }.take(6)
     }
 
+    // Полное чтение ника всеми распознавателями по свежему кадру. Возвращает только варианты, которых ещё нет в known.
+    private fun rereadNick(known: List<String>): List<String> {
+        val fr = grabStrips() ?: return emptyList()
+        return try {
+            val r = ocr.read(fr.nick, true, true, true)
+            val have = known.map { TextUtil.skeleton(it) }.toSet()
+            r.candidates.filter { TextUtil.skeleton(it) !in have }
+        } finally { fr.nick.recycle(); fr.clan.recycle() }
+    }
+
     // Один поиск по нажатию кнопки: кадр -> чтение ника и клана -> поиск игрока -> колода или список вариантов
     private fun scanOnce() {
         if (!busy.compareAndSet(false, true)) return
@@ -778,13 +809,15 @@ class CaptureService : Service() {
                 val needClan = attempt == 0 || (clanLists.all { it.isEmpty() } && !TextUtil.isNoClan(clanRaw))
                 val clanF = if (needClan) ioPool.submit(java.util.concurrent.Callable { ocr.read(fr.clan, retry, false) }) else null
                 val nickR = ocr.read(fr.nick, retry, true)
-                val clanR = try { clanF?.get(20, TimeUnit.SECONDS) } catch (_: Exception) { null }
+                // ник уверенный: клан ждём недолго, иначе поиск стартует без него (тогда сайт пойдёт сразу)
+                var clanLate = false
+                val clanR = try { clanF?.get(if (nickR.sure) 2_500L else 6_000L, TimeUnit.MILLISECONDS) } catch (_: Exception) { clanLate = true; clanF?.cancel(true); null }
                 if (dbgOn) {
                     dbg.append("#${attempt + 1} nick: ${nickR.dbg}\n")
                     if (clanR != null) dbg.append("#${attempt + 1} clan: ${clanR.dbg}\n")
                     if (attempt == 0) { saveDbg(fr.nick, "eurus_nick_$t0.png"); saveDbg(fr.clan, "eurus_clan_$t0.png") }
                 }
-                fr.nick.recycle(); fr.clan.recycle()
+                fr.nick.recycle(); if (!clanLate) fr.clan.recycle() // если распознаватель ещё читает полоску клана, её не трогаем
                 nickLists.add(nickR.candidates)
                 if (nickR.fast) fastNick = true
                 if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw) }
@@ -809,22 +842,15 @@ class CaptureService : Service() {
             }
             push(JSONObject().put("status", "searching").put("nick", nicks[0]))
             val t1 = System.currentTimeMillis()
-            var out = api!!.lookup(nicks, clans, noClan, clanTag) { q, ok -> siteSearch(q, ok) }
-            // Быстрое чтение (только латиница) не нашло игрока: один раз перечитываем ник всеми распознавателями
-            if (out.deck == null && fastNick) {
-                push(JSONObject().put("status", "searching").put("nick", nicks[0]))
-                val fr2 = grabStrips()
-                if (fr2 != null) {
-                    val r2 = try { ocr.read(fr2.nick, true, true, true) } finally { fr2.nick.recycle(); fr2.clan.recycle() }
-                    val have = nicks.map { TextUtil.skeleton(it) }.toSet()
-                    val more = r2.candidates.filter { TextUtil.skeleton(it) !in have }
-                    if (more.isNotEmpty()) {
-                        val all = (more + nicks).take(4)
-                        val out2 = api!!.lookup(all, clans, noClan, clanTag) { q, ok -> siteSearch(q, ok) }
-                        if (out2.deck != null || out2.choices.isNotEmpty()) { out = out2; nicks = all }
-                    }
-                }
-            }
+            // Потолок поиска. Если ник прочитан быстрым способом (только латиница), полное перечитывание
+            // всеми распознавателями идёт параллельно поиску и подключается, только если игрок не найден.
+            val sd = maxOf(t0 + SEARCH_BUDGET_MS, System.currentTimeMillis() + 4_000L)
+            searchDeadline = sd
+            val nicksNow = nicks
+            val moreF = if (fastNick) ioPool.submit(java.util.concurrent.Callable<List<String>> { rereadNick(nicksNow) }) else null
+            val out = api!!.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF) { q, ok -> siteSearch(q, ok) }
+            moreF?.cancel(false)
+            if (out.nicksUsed.isNotEmpty()) nicks = out.nicksUsed
             val times = JSONObject().put("ocr", tOcr).put("find", System.currentTimeMillis() - t1)
             if (dbgOn) writeDebug(dbg, nicks, clans, clanTag, noClan, out, tOcr, System.currentTimeMillis() - t1)
             val script = Stats.scriptOf(nicks[0])

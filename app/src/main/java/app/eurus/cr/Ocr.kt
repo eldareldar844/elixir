@@ -295,6 +295,17 @@ class Ocr(private val dir: File) {
         return out.take(max)
     }
 
+    /** Заранее загружает модели (латиница ML Kit, Paddle, Tesseract), чтобы первый поиск не тратил время на их запуск. */
+    fun warm() {
+        val b = Bitmap.createBitmap(160, 48, Bitmap.Config.ARGB_8888)
+        try {
+            b.eraseColor(Color.WHITE)
+            try { Tasks.await(latin.process(InputImage.fromBitmap(b, 0)), 10, TimeUnit.SECONDS) } catch (_: Throwable) {}
+            if (paddle.ready()) try { paddle.read(b, true) } catch (_: Throwable) {}
+            if (tessDataReady()) try { tessOnly(b, false) } catch (_: Throwable) {}
+        } finally { b.recycle() }
+    }
+
     fun close() {
         try { latin.close() } catch (_: Throwable) {}
         for (r in listOf(zh, ja, ko, dv)) try { r.close() } catch (_: Throwable) {}
