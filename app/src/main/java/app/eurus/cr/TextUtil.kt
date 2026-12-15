@@ -234,7 +234,7 @@ object TextUtil {
 
     // Символы, которые OCR путает; в запросах к сайту подставляем наиболее вероятную замену
     private val FLIP: Map<Char, Char> = mapOf(
-        '1' to 'l', 'l' to '1', 'I' to 'l', '0' to 'o', 'O' to 'o', 'o' to '0', '5' to 's', 'S' to '5', '8' to 'b', 'B' to '8'
+        '1' to 'l', 'l' to '1', 'I' to 'l', '0' to 'o', 'O' to 'o', 'o' to '0', '5' to 's', 'S' to '5', '8' to 'b', 'B' to '8', 'C' to 'G', 'G' to 'C'
     )
     private val RISKY_SPLIT = Regex("[1lI|i0Oo5S8B\\s]+")
 
@@ -260,7 +260,7 @@ object TextUtil {
                 val alt = FLIP[q[i]] ?: continue
                 add(q.substring(0, i) + alt + q.substring(i + 1))
                 flips++
-                if (flips >= 2) break
+                if (flips >= 3) break
             }
             q.split(' ').firstOrNull()?.takeIf { it.length >= 3 }?.let { add(it) }
             // Эмодзи и значки между словами или внутри ника в запрос не попадают (они становятся пробелом или пропадают), а в имени игрока
@@ -285,9 +285,28 @@ object TextUtil {
         if (' ' !in q && core(q).length >= 7) { val h = q.length / 2; add(q.take(h)); add(q.drop(h)) }
         if (q.length >= 7) add(q.take(6))
         if (q.length >= 5) add(q.take(4))
+        // иероглифы: сервис ищет от 3 символов, а названия без пробелов длинные, поэтому пробуем и самое короткое начало
+        if (q.length >= 4 && !isLatinLike(q)) add(q.take(3))
         if (q.length >= 5) add(q.drop(1))
         if (q.length >= 6) add(q.dropLast(2))
-        return out.take(max)
+        return out.take(if (isLatinLike(q)) max else max + 1)
+    }
+
+    /**
+     * Строки клана, по которым есть смысл искать: без мусора распознавателя («c», «27/5 02 58215212») и без почти одинаковых повторов.
+     * Если не осталось ни одной, поиск сразу идёт по сайту, не тратя время на пустые запросы к API.
+     */
+    fun cleanClans(list: List<String>): List<String> {
+        val out = ArrayList<String>()
+        for (c in list) {
+            val k = core(c)
+            if (k.length < 3) continue
+            if (k.length >= 6 && k.count { it.isDigit() } * 100 > k.length * 45) continue
+            if (!plausible(c)) continue
+            if (out.any { sim(it, c) >= 0.8 }) continue
+            out.add(c)
+        }
+        return out
     }
 
     /** Варианты ника без «мусора» по краям: хвостовой значок («Yues/i |» -> «Yues»), лишняя первая буква от рамки («LeMRe» -> «eMRe»). */

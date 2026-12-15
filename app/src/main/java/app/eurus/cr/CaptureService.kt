@@ -1077,6 +1077,7 @@ class CaptureService : Service() {
             sb.append(ocrLog)
             sb.append("nicks=").append(nicks).append(" clans=").append(clans).append(" tag=").append(tag).append(" noClan=").append(noClan).append('\n')
             sb.append("queries=").append(TextUtil.queryVariants(nicks)).append('\n')
+            api?.drainNotes()?.takeIf { it.isNotEmpty() }?.let { sb.append("clanapi: ").append(it).append('\n') }
             sb.append("result=").append(if (out.deck != null) "deck " + out.deck.optString("player") else "choices " + out.choices.joinToString { it.name })
                 .append(" | ").append(out.diag).append(" | ocr ").append(tOcr).append(" ms, find ").append(tFind).append(" ms\n")
             out.deck?.optJSONObject("stats")?.optString("raw")?.let { sb.append("pol: ").append(it).append('\n') }

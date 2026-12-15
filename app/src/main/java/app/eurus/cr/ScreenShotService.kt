@@ -60,6 +60,27 @@ class ScreenShotService : AccessibilityService() {
     companion object {
         @Volatile private var instance: ScreenShotService? = null
         fun isRunning(): Boolean = instance != null
-        fun capture(): Bitmap? = instance?.shoot()
+
+        /** Включена ли служба в настройках (даже если система ещё не подключила её к приложению). */
+        fun isEnabled(ctx: android.content.Context): Boolean {
+            if (instance != null) return true
+            return try {
+                val list = android.provider.Settings.Secure.getString(
+                    ctx.contentResolver, android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+                ) ?: return false
+                val me = android.content.ComponentName(ctx, ScreenShotService::class.java)
+                list.split(':').any {
+                    val c = android.content.ComponentName.unflattenFromString(it)
+                    c != null && c == me
+                }
+            } catch (_: Throwable) { false }
+        }
+
+        fun capture(): Bitmap? {
+            // после запуска система подключает службу не сразу: ждём до 4 секунд
+            var k = 0
+            while (instance == null && k++ < 20) Thread.sleep(200)
+            return instance?.shoot()
+        }
     }
 }

@@ -433,7 +433,7 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
         if (Build.VERSION.SDK_INT >= 30) {
-            if (ScreenShotService.isRunning()) {
+            if (ScreenShotService.isEnabled(this)) {
                 // снимки через службу специальных возможностей: с системной записью экрана не конфликтует
                 startForegroundService(Intent(this, CaptureService::class.java).putExtra("a11y", true))
                 moveTaskToBack(true)

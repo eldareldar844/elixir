@@ -54,6 +54,10 @@ class ApiClient(private val token: String) {
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
+    // Что ответил API на поиск клана (для файла диагностики)
+    private val dbgNotes = java.util.Collections.synchronizedList(ArrayList<String>())
+    fun drainNotes(): String { synchronized(dbgNotes) { val r = dbgNotes.joinToString("; "); dbgNotes.clear(); return r } }
+
     // Один быстрый повтор при обрыве связи или таймауте; ошибки самого API (403, 404...) не повторяем.
     // Если общий потолок поиска близко, запрос получает только оставшееся время.
     private fun get(path: String): String {
@@ -106,7 +110,9 @@ class ApiClient(private val token: String) {
         val variants = TextUtil.clanQueryVariants(clan)
         if (variants.isEmpty()) return emptyList()
         fun fetch(q: String): List<Pair<Double, JSONObject>> {
-            val body = getOrNull("/clans?name=${enc(q)}&limit=100") ?: getOrNull("/clans?name=${enc(q)}&limit=10") ?: return emptyList()
+            val body = try { getOrNull("/clans?name=${enc(q)}&limit=100") ?: getOrNull("/clans?name=${enc(q)}&limit=10") }
+                catch (e: RuntimeException) { dbgNotes.add("${q.take(10)} -> ${e.message?.take(40)}"); throw e }
+            if (body == null) { dbgNotes.add("${q.take(10)} -> API 400/404"); return emptyList() }
             val items = JSONObject(body).getJSONArray("items")
             val out = ArrayList<Pair<Double, JSONObject>>()
             for (i in 0 until items.length()) {
@@ -114,6 +120,7 @@ class ApiClient(private val token: String) {
                 val cs = TextUtil.clanSim(c.getString("name"), clan)
                 if (cs >= thr) out.add(cs to c)
             }
+            dbgNotes.add("${q.take(10)} -> ${items.length()} в API, ${out.size} подошло")
             return out
         }
         val cs = ExecutorCompletionService<List<Pair<Double, JSONObject>>>(pool)
@@ -460,8 +467,9 @@ class ApiClient(private val token: String) {
      * Клан не прочитан или игрок без клана: сайт стартует сразу.
      * Круг заканчивается, когда есть победитель, оба пути закончились или наступил searchDeadline.
      */
-    private fun round(nicks: List<String>, clans: List<String>, noClan: Boolean, clanTag: String?, searchDeadline: Long,
+    private fun round(nicks: List<String>, clansIn: List<String>, noClan: Boolean, clanTag: String?, searchDeadline: Long,
                       site: (List<String>, (List<SitePlayer>) -> Boolean) -> SiteOut?): Round {
+        val clans = TextUtil.cleanClans(clansIn)
         val diag = java.util.Collections.synchronizedList(ArrayList<String>())
         val choices = java.util.Collections.synchronizedList(ArrayList<Choice>())
         val clan0 = clans.firstOrNull() ?: ""
