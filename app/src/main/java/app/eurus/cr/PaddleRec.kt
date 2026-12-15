@@ -48,6 +48,24 @@ class PaddleRec(private val dir: File, private val lang: String = "eslav", priva
             }
         }
     }
+    /** Загружает модель и словарь (лениво). Возвращает сессию или null, если не вышло. */
+    @Synchronized private fun open(): OrtSession? {
+        session?.let { return it }
+        if (!ready()) return null
+        return try {
+            val e = OrtEnvironment.getEnvironment()
+            val opts = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
+            val s = e.createSession(modelFile.absolutePath, opts)
+            chars = dictFile.readLines(Charsets.UTF_8).filter { it.isNotEmpty() }
+            env = e
+            session = s
+            s
+        } catch (_: Throwable) {
+            failed = true
+            null
+        }
+    }
+
     fun read(strip: Bitmap, nickLine: Boolean): Pair<String, Int>? {
         if (open() == null) return null
         val a = run(strip)
