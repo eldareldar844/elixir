@@ -50,7 +50,7 @@ class Ocr(private val dir: File) {
     private var api: TessBaseAPI? = null
     // Второй набор Tesseract: тайский, иврит, греческий (ML Kit и Paddle их не читают). Запускается только когда остальные
     // распознаватели не дали ничего внятного, поэтому обычный поиск не замедляется.
-    private val tessExtraLangs = listOf("heb")   // тайский и греческий читает Paddle (лучше), иврит только Tesseract
+    private val tessExtraLangs = listOf("heb", "ben")   // тайский, греческий, тамильский, телугу читает Paddle (лучше); иврит и бенгальский только Tesseract
     private val tessExtraLangString get() = (tessExtraLangs + "eng").joinToString("+")
     private var apiX: TessBaseAPI? = null
     private fun minSize(lang: String) = if (lang in tessExtraLangs) 30_000L else 100_000L
@@ -61,18 +61,24 @@ class Ocr(private val dir: File) {
     private val paddleTh = PaddleRec(File(dir, "paddle_thai"), "thai")
     private val paddleEl = PaddleRec(File(dir, "paddle_greek"), "greek")
     private val paddleAr = PaddleRec(File(dir, "paddle_arabic"), "arabic", true, "ar")
+    private val paddleKo = PaddleRec(File(dir, "paddle_korean"), "korean")
+    private val paddleTa = PaddleRec(File(dir, "paddle_tamil"), "tamil")
+    private val paddleTe = PaddleRec(File(dir, "paddle_telugu"), "telugu")
     private fun tessDataReady(): Boolean = tessLangs.all { dataFile(it).length() > 100_000 }
     private fun tessExtraReady(): Boolean = (tessExtraLangs + "eng").all { dataFile(it).length() > minSize(it) }
 
     /** Готов хотя бы один распознаватель кириллицы: Paddle (основной) или Tesseract (запасной, нужен для арабского). */
     fun tessReady(): Boolean = paddle.ready() || tessDataReady()
 
-    /** Скачивает модели и словари: Tesseract (кириллица, арабский, иврит) и Paddle (кириллица, тайский, греческий, арабский); около 40 МБ, один раз. Вызывать не из главного потока. */
+    /** Скачивает модели и словари: Tesseract (кириллица, арабский, иврит) и Paddle (кириллица, тайский, греческий, арабский, корейский, тамильский, телугу); около 75 МБ, один раз. Вызывать не из главного потока. */
     fun ensureTessData() {
         try { paddle.ensureFiles() } catch (_: Throwable) {}
         try { paddleTh.ensureFiles() } catch (_: Throwable) {}
         try { paddleEl.ensureFiles() } catch (_: Throwable) {}
         try { paddleAr.ensureFiles() } catch (_: Throwable) {}
+        try { paddleKo.ensureFiles() } catch (_: Throwable) {}
+        try { paddleTa.ensureFiles() } catch (_: Throwable) {}
+        try { paddleTe.ensureFiles() } catch (_: Throwable) {}
         val http = OkHttpClient.Builder().callTimeout(120, TimeUnit.SECONDS).build()
         for (lang in tessLangs + tessExtraLangs) {
             val f = dataFile(lang)
@@ -307,16 +313,23 @@ class Ocr(private val dir: File) {
         // Тайский, иврит, греческий: отдельный проход Tesseract, только если ни один распознаватель не дал чистого результата
         var xt = ""
         var xt2 = ""
+        var xt3 = ""
         var extraSure = false
         val anyClean = latOk || maskOk || tessSure || jaKana || koClean || zhHan ||
             (TextUtil.hasDeva(dvT) && !TextUtil.mixedScripts(dvT)) ||
             (tr != null && tr.second >= 60 && TextUtil.isCleanLatin(tr.first) && TextUtil.plausible(tr.first))
-        if (!anyClean && (paddleTh.ready() || paddleEl.ready() || tessExtraReady())) {
-            // тайский и греческий читают модели Paddle, иврит только Tesseract; берём самое уверенное чтение этих алфавитов
+        // Тайский, греческий, тамильский, телугу, иврит, бенгальский. Индийские письмена ML Kit читает как деванагари и часто выдаёт
+        // за него мусор, поэтому проход включается и тогда, когда «деванагари» что-то прочитал.
+        val indicNeeded = !anyClean || TextUtil.hasDeva(dvT)
+        if (indicNeeded && (paddleTh.ready() || paddleEl.ready() || paddleTa.ready() || paddleTe.ready() || tessExtraReady())) {
             val xs = ArrayList<Pair<String, Int>>()
-            try { paddleTh.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
-            try { paddleEl.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
-            var bx = xs.filter { it.second >= 50 && TextUtil.hasThaiHebGreek(it.first) }.maxByOrNull { it.second }
+            if (!anyClean) {
+                try { paddleTh.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
+                try { paddleEl.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
+            }
+            try { paddleTa.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
+            try { paddleTe.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
+            var bx = xs.filter { it.second >= 50 && (TextUtil.hasThaiHebGreek(it.first) || TextUtil.hasTamTel(it.first)) }.maxByOrNull { it.second }
             if ((bx == null || bx.second < 70) && tessExtraReady()) {
                 val tx = try { tessOnly(strip, retry || full, true) } catch (_: Throwable) { null }
                 if (tx != null && tx.second >= 50 && TextUtil.hasThaiHebGreek(tx.first) && (bx == null || tx.second > bx.second)) bx = tx
@@ -335,13 +348,23 @@ class Ocr(private val dir: File) {
             }
         }
 
+        // Корейский: модель Paddle как второе чтение к ML Kit (если тот что-то прочитал или ничего чистого не вышло)
+        if (koClean || !anyClean) {
+            val pk = try { paddleKo.read(strip, nickLine) } catch (_: Throwable) { null }
+            if (pk != null && pk.second >= 55 && TextUtil.hasHangul(pk.first)) {
+                if (koClean) ordered.add(pk.first) else ordered.add(0, pk.first)
+                if (pk.second >= 80) extraSure = true
+                xt3 = pk.first
+            }
+        }
+
         val seen = HashSet<String>()
         val unique = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }
         // непохожее на ник (сплошные знаки) уходит в конец списка
         val cands = finish(unique.filter { TextUtil.plausible(it) } + unique.filter { !TextUtil.plausible(it) }, nickLine, 6)
-        val raw = listOf(lat, maskT, zhT, jaT, koT, dvT, tr?.first.orEmpty(), xt, xt2).filter { it.isNotBlank() }
+        val raw = listOf(lat, maskT, zhT, jaT, koT, dvT, tr?.first.orEmpty(), xt, xt2, xt3).filter { it.isNotBlank() }
         val dbg = dbgHead + " zh=[$zhT] ja=[$jaT] ko=[$koT] dv=[$dvT]" + (if (tr != null && te == null) " tess=[${tr.first}]/${tr.second}" else "") +
-            (if (xt.isNotEmpty()) " thhebel=[$xt]" else "") + (if (xt2.isNotEmpty()) " arab=[$xt2]" else "")
+            (if (xt.isNotEmpty()) " thhebel=[$xt]" else "") + (if (xt2.isNotEmpty()) " arab=[$xt2]" else "") + (if (xt3.isNotEmpty()) " kor=[$xt3]" else "")
         return Result(cands, raw, tessSure || latSure || extraSure, dbg = dbg)
     }
 
@@ -372,6 +395,9 @@ class Ocr(private val dir: File) {
         try { paddleTh.close() } catch (_: Throwable) {}
         try { paddleEl.close() } catch (_: Throwable) {}
         try { paddleAr.close() } catch (_: Throwable) {}
+        try { paddleKo.close() } catch (_: Throwable) {}
+        try { paddleTa.close() } catch (_: Throwable) {}
+        try { paddleTe.close() } catch (_: Throwable) {}
         synchronized(this) {
             try { api?.recycle() } catch (_: Throwable) {}; api = null
             try { apiX?.recycle() } catch (_: Throwable) {}; apiX = null

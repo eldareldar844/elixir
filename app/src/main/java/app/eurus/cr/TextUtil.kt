@@ -27,12 +27,29 @@ object TextUtil {
     private fun stripMarks(s: String) = s.replace("\u2122", "").replace("\u2120", "").replace("\u00AE", "")
 
     /** Только буквы и цифры любого алфавита, NFKC (𝓔𝓾𝓻𝓾𝓼 -> eurus), нижний регистр. $ © @ € £ ¥ читаются как буквы, ™ ® и эмодзи выброшены. */
+    // Латинские буквы с диакритикой для сравнения сводятся к обычным (ü -> u, ş -> s, ñ -> n, ă -> a, ệ -> e): OCR часто теряет значок
+    // или добавляет лишний, а в нике игрока он есть. Другие письменности не трогаем: у них знаки меняют смысл.
+    private val LAT_EXTRA = mapOf('đ'.code to "d", 'ð'.code to "d", 'ł'.code to "l", 'ø'.code to "o", 'ß'.code to "ss", 'æ'.code to "ae",
+        'œ'.code to "oe", 'ħ'.code to "h", 'þ'.code to "th", 'ŧ'.code to "t", 'ı'.code to "i")
+    private fun appendFolded(sb: StringBuilder, cp: Int) {
+        if (cp < 0x80 || Character.UnicodeScript.of(cp) != Character.UnicodeScript.LATIN) { sb.appendCodePoint(cp); return }
+        val low = Character.toLowerCase(cp)
+        LAT_EXTRA[low]?.let { r -> sb.append(if (low != cp) r.replaceFirstChar { it.uppercaseChar() } else r); return }
+        val d = Normalizer.normalize(String(Character.toChars(cp)), Normalizer.Form.NFD)
+        for (ch in d) if (Character.getType(ch) != Character.NON_SPACING_MARK.toInt()) sb.append(ch)
+    }
+    /** Строка без диакритики латинских букв (знаки, цифры и другие письменности остаются как есть). */
+    fun foldAccents(s: String): String {
+        val sb = StringBuilder()
+        for (cp in cps(Normalizer.normalize(s, Normalizer.Form.NFC))) appendFolded(sb, cp)
+        return sb.toString()
+    }
     fun core(s: String): String {
         val n = Normalizer.normalize(stripMarks(s), Normalizer.Form.NFKC).lowercase(Locale.ROOT)
         val sb = StringBuilder()
         for (cp in cps(n)) {
             val m = SYM[cp] ?: cp
-            if (Character.isLetterOrDigit(m)) sb.appendCodePoint(m)
+            if (Character.isLetterOrDigit(m)) appendFolded(sb, m)
         }
         return sb.toString()
     }
@@ -144,7 +161,26 @@ object TextUtil {
     /** Тайский, иврит или греческий: основная часть букв (их читает только дополнительный проход Tesseract). */
     fun hasThaiHebGreek(s: String): Boolean {
         val n = letterCount(s)
-        return n >= 2 && scriptCount(s, Character.UnicodeScript.THAI, Character.UnicodeScript.HEBREW, Character.UnicodeScript.GREEK) * 100 >= n * 60
+        return n >= 2 && scriptCount(s, Character.UnicodeScript.THAI, Character.UnicodeScript.HEBREW, Character.UnicodeScript.GREEK, Character.UnicodeScript.BENGALI) * 100 >= n * 60
+    }
+    /** Тамильская или телугу (их читают модели Paddle). */
+    fun hasTamTel(s: String): Boolean {
+        val n = letterCount(s)
+        return n >= 2 && scriptCount(s, Character.UnicodeScript.TAMIL, Character.UnicodeScript.TELUGU) * 100 >= n * 60
+    }
+    /**
+     * Сходство имени игрока из API с прочитанным ником. Эмодзи и значки в начале, в конце или между словами OCR читает как одну-две
+     * лишние буквы, поэтому допускаем лишнюю букву с края прочитанного ника (с небольшим штрафом).
+     */
+    fun nickSim(apiName: String, read: String): Double {
+        var best = sim(apiName, read)
+        val a = cps(core(read))
+        if (a.size >= 5) {
+            fun sub(from: Int, to: Int): String { val sb = StringBuilder(); for (i in from until to) sb.appendCodePoint(a[i]); return sb.toString() }
+            best = maxOf(best, sim(apiName, sub(1, a.size)) - 0.05, sim(apiName, sub(0, a.size - 1)) - 0.05)
+            if (a.size >= 7) best = maxOf(best, sim(apiName, sub(1, a.size - 1)) - 0.08)
+        }
+        return best
     }
     fun hasCyrArab(s: String) = scriptCount(s, Character.UnicodeScript.CYRILLIC, Character.UnicodeScript.ARABIC) >= 2
 
@@ -207,7 +243,7 @@ object TextUtil {
      * поэтому все варианты начинаются с начала строки: целый ник, замены похожих символов, первое слово, начало 6 и 4 символа.
      * Единственное исключение: вариант без первого символа (мусор от значка или рамки часто попадает в начало).
      */
-    fun queryVariants(nicks: List<String>, max: Int = 7): List<String> {
+    fun queryVariants(nicks: List<String>, max: Int = 9): List<String> {
         val out = LinkedHashSet<String>()
         fun add(q: String?) {
             val t = q?.trim().orEmpty()
@@ -216,6 +252,8 @@ object TextUtil {
         for ((idx, n) in nicks.take(3).withIndex()) {
             val q = searchQuery(n) ?: continue
             add(q)
+            // ник читается без диакритики, а запрос по сайту может быть чувствителен к ней: пробуем и свёрнутый вариант
+            foldAccents(q).let { if (it != q) add(it) }
             if (idx > 0) continue
             var flips = 0
             for (i in q.indices) {
@@ -225,6 +263,10 @@ object TextUtil {
                 if (flips >= 2) break
             }
             q.split(' ').firstOrNull()?.takeIf { it.length >= 3 }?.let { add(it) }
+            // Эмодзи и значки между словами или внутри ника в запрос не попадают (они становятся пробелом или пропадают), а в имени игрока
+            // они есть, и поиск по целой строке ничего не находит. Поэтому ищем ещё по отдельным словам и по половинам строки.
+            q.split(' ').filter { core(it).length >= 3 }.sortedByDescending { it.length }.take(2).forEach { add(it) }
+            if (' ' !in q && core(q).length >= 7) { val h = q.length / 2; add(q.take(h)); add(q.drop(h)) }
             if (q.length >= 7) add(q.take(6))
             if (q.length >= 5) add(q.take(4))
             if (q.length >= 5) add(q.drop(1))
@@ -233,12 +275,14 @@ object TextUtil {
     }
 
     /** Запросы для поиска клана по названию: целое, самое длинное слово, начало 6 и 4 символа, без первого и без двух последних символов. */
-    fun clanQueryVariants(clan: String, max: Int = 5): List<String> {
+    fun clanQueryVariants(clan: String, max: Int = 6): List<String> {
         val q = searchQuery(clan) ?: return emptyList()
         val out = LinkedHashSet<String>()
         fun add(x: String?) { val t = x?.trim().orEmpty(); if (t.length >= 3 && core(t).length >= 3) out.add(t) }
         add(q)
         add(q.split(' ').maxByOrNull { it.length })
+        q.split(' ').filter { core(it).length >= 3 }.sortedByDescending { it.length }.drop(1).take(1).forEach { add(it) }
+        if (' ' !in q && core(q).length >= 7) { val h = q.length / 2; add(q.take(h)); add(q.drop(h)) }
         if (q.length >= 7) add(q.take(6))
         if (q.length >= 5) add(q.take(4))
         if (q.length >= 5) add(q.drop(1))

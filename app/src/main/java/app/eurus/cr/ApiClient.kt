@@ -191,7 +191,7 @@ class ApiClient(private val token: String) {
                 if (m.strong) rosterAll.add(m)
                 var top = 0.0
                 for (n in nicks) {
-                    val s = TextUtil.sim(m.name, n)
+                    val s = TextUtil.nickSim(m.name, n)
                     if (s > top) top = s
                     // название клана совпало не точно: игрок оттуда засчитывается, только если и ник почти совпал
                     val need = if (m.strong) TextUtil.threshold(n, 0.7) else maxOf(TextUtil.threshold(n, 0.7), 0.82)
@@ -221,7 +221,7 @@ class ApiClient(private val token: String) {
         if (ch.isEmpty() && strongClans == 1 && rosterAll.size in 2..80) {
             val roster = rosterAll.map { m ->
                 var top = 0.0
-                for (n in nicks) top = maxOf(top, TextUtil.sim(m.name, n))
+                for (n in nicks) top = maxOf(top, TextUtil.nickSim(m.name, n))
                 Triple(m, if (top >= 0.35) top else 0.0, m.lastSeen)
             }.sortedWith(compareByDescending<Triple<Mem, Double, String>> { it.second }.thenByDescending { it.third })
                 .take(12).map { Choice(it.first.name, it.first.clanName, it.first.tag, it.second, true) }
@@ -243,7 +243,7 @@ class ApiClient(private val token: String) {
             var best = 0.0; var tag: String? = null
             for (i in 0 until items.length()) {
                 val m = items.getJSONObject(i)
-                val s = TextUtil.sim(m.optString("name"), nick)
+                val s = TextUtil.nickSim(m.optString("name"), nick)
                 if (s > best) { best = s; tag = m.optString("tag") }
             }
             return if (best >= TextUtil.threshold(nick, 0.85)) tag else null
@@ -426,12 +426,12 @@ class ApiClient(private val token: String) {
         for (x in players) {
             if (x.banned) continue
             var s = 0.0
-            for (n in nicks) { val v = TextUtil.sim(x.name, n); if (v > s) s = v }
+            for (n in nicks) { val v = TextUtil.nickSim(x.name, n); if (v > s) s = v }
             if (s < 0.5) continue
             val hasClan = x.clanName.isNotEmpty()
             var bonus = 0.0
             if (noClan) { if (!hasClan) bonus = 0.25 }
-            else if (clan.isNotBlank() && hasClan && TextUtil.sim(x.clanName, clan) >= TextUtil.threshold(clan, 0.6)) bonus = 0.3
+            else if (clan.isNotBlank() && hasClan && TextUtil.clanSim(x.clanName, clan) >= TextUtil.threshold(clan, 0.6)) bonus = 0.3
             res.add(Ranked(s + bonus, s, x))
         }
         return res.sortedByDescending { it.total }
