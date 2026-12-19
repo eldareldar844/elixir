@@ -92,7 +92,6 @@ class CaptureService : Service() {
     @Volatile private var warming = false      // идёт прогрев: проверка Cloudflare в фоне
     @Volatile private var loadGen = 0          // счётчик загрузок страницы поиска (чтобы не усыпить окно, пока оно нужно)
     @Volatile private var cfHit = false        // в текущем поиске сайт просил проверку (или мы его пропустили из-за неё)
-    @Volatile private var useA11y = false      // кадры берём через службу специальных возможностей, а не MediaProjection
     @Volatile private var capForced = false    // пауза зеркала не сработала: держим запись постоянно, как раньше
     @Volatile private var destroyed = false
     @Volatile private var lastScript = -1      // алфавит последнего ника (для статистики выбора из списка)
@@ -119,7 +118,6 @@ class CaptureService : Service() {
     override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
         if (i == null) { stopSelf(); return START_NOT_STICKY }
         try {
-        useA11y = i.getBooleanExtra("a11y", false) && Build.VERSION.SDK_INT >= 30
         startFg()
         if (!Access.isAllowed(this)) { stopSelf(); return START_NOT_STICKY }
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
@@ -130,10 +128,10 @@ class CaptureService : Service() {
             ?.takeIf { it.size == 4 }?.let { region = it.toFloatArray() }
         @Suppress("DEPRECATION")
         val data = i.getParcelableExtra<Intent>("data")
-        if (data == null && !useA11y) { stopSelf(); return START_NOT_STICKY }
+        if (data == null) { stopSelf(); return START_NOT_STICKY }
         showOverlay()
         main.postDelayed(warmTick, 5_000) // прогрев не сразу, чтобы не нагружать телефон во время загрузки игры
-        if (!useA11y && data != null) startCapture(i.getIntExtra("code", 0), data)
+        startCapture(i.getIntExtra("code", 0), data)
         if (!prefs.getBoolean("calibrated", false)) {
             main.postDelayed({ push(JSONObject().put("status", "hint")
                 .put("msg", Lang.t("hint_first"))) }, 1500)
@@ -156,11 +154,7 @@ class CaptureService : Service() {
         val n = Notification.Builder(this, "eurus").setContentTitle(Lang.t("notif_title"))
             .setContentText(Lang.t("notif_text")).setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentIntent(pi).build()
-        if (useA11y) {
-            // без MediaProjection: на Android 14+ нужен тип specialUse, раньше достаточно типа из манифеста
-            if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            else startForeground(1, n)
-        } else if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(1, n)
     }
 
@@ -392,9 +386,8 @@ class CaptureService : Service() {
         try { vd?.setSurface(null); drainReader() } catch (_: Throwable) { capForced = true; try { vd?.setSurface(reader?.surface) } catch (_: Throwable) {} }
     }
 
-    // Кадр экрана целиком: через службу специальных возможностей (не мешает записи экрана) или через MediaProjection
+    // Кадр экрана целиком через MediaProjection
     private fun acquireBitmap(): Bitmap? {
-        if (useA11y) return ScreenShotService.capture()
         val img = acquireImage() ?: return null
         val sw = img.width; val sh = img.height
         val full = try { toBitmap(img) } finally { img.close() }
