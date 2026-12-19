@@ -34,7 +34,7 @@ class ApiClient(private val token: String) {
     /** cf = сайт просит проверку Cloudflare (игроков нет, нужна ручная проверка). */
     class SiteOut(val players: List<SitePlayer>, val note: String, val cf: Boolean = false)
 
-    private class Mem(val name: String, val tag: String, val clanName: String, val strong: Boolean, val lastSeen: String = "")
+    private class Mem(val name: String, val tag: String, val clanName: String, val strong: Boolean, val lastSeen: String = "", val trophies: Int = -1)
     private class ClanRef(val tag: String, val name: String, val strong: Boolean)
     private class ClanHit(val tag: String?, val choices: List<Choice>, val clans: Int, val members: Int, val alts: List<String> = emptyList())
     private class Ranked(val total: Double, val sim: Double, val p: SitePlayer)
@@ -51,6 +51,7 @@ class ApiClient(private val token: String) {
     @Volatile private var hardDeadline = Long.MAX_VALUE
     // Отмена текущего поиска (новый поиск по кнопке): новые запросы не начинаем, ожидание прерываем
     @Volatile private var cancelled = false
+    @Volatile private var shownNum: Int? = null   // число под кланом на экране в текущем поиске
     fun cancel() { cancelled = true }
     private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
 
@@ -178,7 +179,7 @@ class ApiClient(private val token: String) {
                     val ms = JSONObject(body).getJSONArray("items")
                     for (j in 0 until ms.length()) {
                         val m = ms.getJSONObject(j)
-                        out.add(Mem(m.getString("name"), m.getString("tag"), c.name, c.strong, m.optString("lastSeen", "")))
+                        out.add(Mem(m.getString("name"), m.getString("tag"), c.name, c.strong, m.optString("lastSeen", ""), m.optInt("trophies", -1)))
                     }
                 }
                 out
@@ -216,6 +217,23 @@ class ApiClient(private val token: String) {
         for (f in futs) f.cancel(true) // уверенное совпадение найдено: оставшиеся кланы не проверяем
         val e0 = err
         if (bestTag == null && members == 0 && e0 != null) throw RuntimeException(e0.cause?.message ?: e0.message ?: Lang.t("e_api"))
+        // Число на экране: среди участников уверенно найденных кланов отбираем тех, у кого кубки дают именно это число.
+        // Число важнее имени: игрок с другим числом точно не соперник. Если игрока с таким числом нет (лига, где число это медали),
+        // решает имя, а проверка по профилю идёт после.
+        val shown = shownNum
+        if (shown != null) {
+            val fit = rosterAll.filter { trophyFits(shown, it.trophies) }.distinctBy { it.tag }
+            dbgNotes.add("число $shown -> ${fit.size} подошло")
+            if (fit.isNotEmpty()) {
+                val sf = fit.map { m -> var top = 0.0; for (n in nicks) top = maxOf(top, TextUtil.nickSim(m.name, n)); m to top }.sortedByDescending { it.second }
+                val best0 = sf[0]
+                val unique = sf.size == 1 || (best0.second >= 0.35 && best0.second - sf[1].second >= 0.1)
+                if (unique) return ClanHit(best0.first.tag, emptyList(), clans.size, members,
+                    sf.drop(1).filter { it.second >= maxOf(0.85, best0.second - 0.06) }.map { it.first.tag })
+                // несколько игроков с таким числом, а имя не помогает: показываем их списком
+                return ClanHit(null, sf.take(12).map { Choice(it.first.name, it.first.clanName, it.first.tag, it.second, true) }, clans.size, members)
+            }
+        }
         if (bestTag != null) return ClanHit(bestTag, emptyList(), clans.size, members,
             matched.entries.filter { it.key != bestTag && it.value >= maxOf(0.85, best - 0.06) }.sortedByDescending { it.value }.take(4).map { it.key })
         val sorted = scored.sortedByDescending { it.first }
@@ -474,19 +492,23 @@ class ApiClient(private val token: String) {
         return if (n.length < 3) "" else n + "|" + TextUtil.skeleton(clans.firstOrNull() ?: "")
     }
 
-    // Число под строкой клана на экране: кубки лестницы показываются так: до 14000 как есть, от 14000 до 14500 минус 14000, от 14500 до 15000
-    // минус 14500; в лиге это медали (до 4000). true или false, если число подходит или нет; null, если сверять нечем.
+    // Число под строкой клана на экране совпадает с кубками игрока строго (без допуска): до 14000 кубков число то же, от 14000 до 14500
+    // показывается кубки минус 14000, от 14500 до 15000 кубки минус 14500.
+    private fun trophyFits(n: Int, t: Int): Boolean {
+        if (t < 0) return false
+        val shownT = if (t < 14000) t else if (t < 14500) t - 14000 else t - 14500
+        return shownT == n
+    }
+
+    // Проверка найденного игрока по числу: true или false, если число подходит или нет; null, если сверять нечем.
+    // В лиге число это медали (до 4000), они берутся из профиля.
     private fun numberFits(n: Int, stats: JSONObject?): Boolean? {
         if (stats == null) return null
         val t = stats.optInt("trophies", -1); val med = stats.optInt("medals", -1); val league = stats.optInt("league", 0)
         if (t < 0 && med < 0) return null
-        val tol = 60   // профиль может опережать экран на матч-два
-        if (t >= 0) {
-            val shownT = if (t < 14000) t else if (t < 14500) t - 14000 else t - 14500
-            if (Math.abs(shownT - n) <= tol) return true
-        }
+        if (trophyFits(n, t)) return true
         if (n <= 4000) {
-            if (med >= 0 && Math.abs(med - n) <= tol) return true
+            if (med >= 0 && med == n) return true
             if (med < 0 && league > 0) return null   // игрок в лиге, а медалей в профиле нет: сверить нечем
         }
         return false
@@ -611,6 +633,7 @@ class ApiClient(private val token: String) {
                site: (List<String>, (List<SitePlayer>) -> Boolean) -> SiteOut?): Outcome {
         hardDeadline = finalDeadline
         cancelled = false
+        shownNum = shown
         val ckey = cacheKey(nicks, clans)
         if (ckey.isNotEmpty()) tagCache[ckey]?.let { t ->
             val d = try { lastDeck(t) } catch (_: Exception) { null }
