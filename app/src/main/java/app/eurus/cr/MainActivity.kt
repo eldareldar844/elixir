@@ -432,6 +432,27 @@ class MainActivity : Activity() {
             return
         }
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+        if (Build.VERSION.SDK_INT >= 30) {
+            if (ScreenShotService.isEnabled(this)) {
+                // снимки через службу специальных возможностей: с системной записью экрана не конфликтует
+                startForegroundService(Intent(this, CaptureService::class.java).putExtra("a11y", true))
+                moveTaskToBack(true)
+                return
+            }
+            AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(Lang.t("a11y_title"))
+                .setMessage(Lang.t("a11y_msg"))
+                .setPositiveButton(Lang.t("a11y_enable")) { _, _ ->
+                    try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (_: Throwable) {}
+                }
+                .setNegativeButton(Lang.t("a11y_skip")) { _, _ -> startProjection() }
+                .show()
+            return
+        }
+        startProjection()
+    }
+
+    private fun startProjection() {
         val mpm = getSystemService(MediaProjectionManager::class.java)
         startActivityForResult(mpm.createScreenCaptureIntent(), 100)
     }

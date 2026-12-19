@@ -92,6 +92,7 @@ class CaptureService : Service() {
     @Volatile private var warming = false      // идёт прогрев: проверка Cloudflare в фоне
     @Volatile private var loadGen = 0          // счётчик загрузок страницы поиска (чтобы не усыпить окно, пока оно нужно)
     @Volatile private var cfHit = false        // в текущем поиске сайт просил проверку (или мы его пропустили из-за неё)
+    @Volatile private var useA11y = false      // кадры берём через службу специальных возможностей, а не MediaProjection
     @Volatile private var capForced = false    // пауза зеркала не сработала: держим запись постоянно, как раньше
     @Volatile private var destroyed = false
     @Volatile private var lastScript = -1      // алфавит последнего ника (для статистики выбора из списка)
@@ -118,6 +119,7 @@ class CaptureService : Service() {
     override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
         if (i == null) { stopSelf(); return START_NOT_STICKY }
         try {
+        useA11y = i.getBooleanExtra("a11y", false) && Build.VERSION.SDK_INT >= 30
         startFg()
         if (!Access.isAllowed(this)) { stopSelf(); return START_NOT_STICKY }
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
@@ -128,10 +130,10 @@ class CaptureService : Service() {
             ?.takeIf { it.size == 4 }?.let { region = it.toFloatArray() }
         @Suppress("DEPRECATION")
         val data = i.getParcelableExtra<Intent>("data")
-        if (data == null) { stopSelf(); return START_NOT_STICKY }
+        if (data == null && !useA11y) { stopSelf(); return START_NOT_STICKY }
         showOverlay()
         main.postDelayed(warmTick, 5_000) // прогрев не сразу, чтобы не нагружать телефон во время загрузки игры
-        startCapture(i.getIntExtra("code", 0), data)
+        if (!useA11y && data != null) startCapture(i.getIntExtra("code", 0), data)
         if (!prefs.getBoolean("calibrated", false)) {
             main.postDelayed({ push(JSONObject().put("status", "hint")
                 .put("msg", Lang.t("hint_first"))) }, 1500)
@@ -154,7 +156,11 @@ class CaptureService : Service() {
         val n = Notification.Builder(this, "eurus").setContentTitle(Lang.t("notif_title"))
             .setContentText(Lang.t("notif_text")).setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentIntent(pi).build()
-        if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        if (useA11y) {
+            // без MediaProjection: на Android 14+ нужен тип specialUse, раньше достаточно типа из манифеста
+            if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            else startForeground(1, n)
+        } else if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         else startForeground(1, n)
     }
 
@@ -384,6 +390,18 @@ class CaptureService : Service() {
     private fun captureOff() {
         if (!powerSave()) return
         try { vd?.setSurface(null); drainReader() } catch (_: Throwable) { capForced = true; try { vd?.setSurface(reader?.surface) } catch (_: Throwable) {} }
+    }
+
+    // Кадр экрана целиком: через службу специальных возможностей (не мешает записи экрана) или через MediaProjection
+    private fun acquireBitmap(): Bitmap? {
+        if (useA11y) return ScreenShotService.capture()
+        val img = acquireImage() ?: return null
+        val sw = img.width; val sh = img.height
+        val full = try { toBitmap(img) } finally { img.close() }
+        if (full.width == sw) return full
+        val out = Bitmap.createBitmap(full, 0, 0, sw, sh)
+        if (out !== full) full.recycle()
+        return out
     }
 
     // Следующий кадр экрана. Если после включения зеркала кадр не пришёл, возвращаемся к постоянной записи.
@@ -652,12 +670,7 @@ class CaptureService : Service() {
 
     // ---------- выбор области ника и клана ----------
     private fun grabFrame(): Bitmap? {
-        val img = acquireImage() ?: return null
-        val sw = img.width; val sh = img.height
-        val full = try { toBitmap(img) } finally { img.close() }
-        val out = Bitmap.createBitmap(full, 0, 0, sw, sh)
-        if (out !== full) full.recycle()
-        return out
+        return acquireBitmap()
     }
 
     // Прячет окно, делает снимок экрана и показывает его на весь экран с рамкой, которую двигает пользователь
@@ -737,9 +750,8 @@ class CaptureService : Service() {
 
     // Один кадр экрана -> полоски ника и клана (+ есть ли значок клана)
     private fun grabStrips(): Frame? {
-        val img = acquireImage() ?: return null
-        val sw = img.width; val sh = img.height
-        val bmp = try { toBitmap(img) } finally { img.close() }
+        val bmp = acquireBitmap() ?: return null
+        val sw = bmp.width; val sh = bmp.height
         val x = (region[0] * sw).toInt(); val y = (region[1] * sh).toInt()
         val cw = ((region[2] - region[0]) * sw).toInt().coerceAtLeast(10)
         val ch = ((region[3] - region[1]) * sh).toInt().coerceAtLeast(10)
@@ -853,7 +865,9 @@ class CaptureService : Service() {
                 val end = System.currentTimeMillis() + RETRY_MAX_MS
                 var tries = 0
                 while (!destroyed && gen == retryGen && System.currentTimeMillis() < end) {
-                    try { Thread.sleep(if (tries == 0) 1_500L else 2_500L) } catch (_: InterruptedException) { return@Runnable }
+                    // паузы растут: сначала часто, потом реже
+                    val pause = when { tries == 0 -> 1_500L; tries < 3 -> 2_500L; tries < 6 -> 5_000L; else -> 10_000L }
+                    try { Thread.sleep(pause) } catch (_: InterruptedException) { return@Runnable }
                     if (gen != retryGen || destroyed) return@Runnable
                     if (!busy.compareAndSet(false, true)) continue
                     try {
@@ -883,6 +897,9 @@ class CaptureService : Service() {
                             return@Runnable
                         }
                         if (out.noBattles) return@Runnable  // игрок найден, но у него нет боёв: повторять нечего
+                        // Все пути ответили, а совпадений нет: тот же запрос даст тот же результат. Повторяем, только если что-то не успело
+                        // или не ответило (не хватило времени, сайт недоступен).
+                        if (!(out.incomplete || out.cf)) break
                         if (cfHit && !warming) warmUp()    // сайт просил проверку: заодно пробуем её пройти
                     } finally { busy.set(false) }
                 }
@@ -925,6 +942,7 @@ class CaptureService : Service() {
             var fastNick = false
             var prevRaw: Set<String>? = null
             var fastClan = false
+            var clanBlank = false   // полоска клана пустая: клана нет или он не на кадре
             val dbgOn = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
             val dbg = StringBuilder()
             // До трёх кадров: следующий берём, только если ник прочитан неуверенно
@@ -960,8 +978,9 @@ class CaptureService : Service() {
                 prevRaw = rawSk
                 nickLists.add(nickR.candidates)
                 if (nickR.fast) fastNick = true
-                if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw); if (clanR.fast) fastClan = true }
-                if (nickR.sure || same) break
+                if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw); if (clanR.fast) fastClan = true; if (clanR.dbg == OCR_BLANK) clanBlank = true }
+                // два кадра с чем-то прочитанным хватает; третий нужен, только если пока ничего не прочитано
+                if (nickR.sure || same || (attempt >= 1 && nickLists.any { it.isNotEmpty() })) break
                 Thread.sleep(200)
             }
             // Клан есть, если прочитан осмысленный текст (и это не «Не в клане»). Значок решает, только когда текст не читается.
@@ -991,7 +1010,7 @@ class CaptureService : Service() {
             val nicksNow = nicks
             val clansNow = clans
             // клан читался быстро (только латиница) или не прочитан совсем: заново всеми распознавателями, там могут быть иероглифы или кириллица
-            val doClan = !noClan && clanTag == null && (fastClan || clans.isEmpty())
+            val doClan = !noClan && clanTag == null && !clanBlank && (fastClan || clans.isEmpty())
             val moreF = if (fastNick || doClan) ioPool.submit(java.util.concurrent.Callable<ApiClient.Extra> { rereadAll(nicksNow, clansNow, fastNick, doClan) }) else null
             val out = api!!.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF) { q, ok -> siteSearch(q, ok) }
             moreF?.cancel(false)
@@ -1023,10 +1042,11 @@ class CaptureService : Service() {
                     lastCtx?.let { startRetry(it) }
                 }
                 else -> {
+                    val again = (out.incomplete || out.cf) && !out.noBattles   // повтор имеет смысл, только если поиск не был завершён
                     push(JSONObject().put("status", "notfound").put("nick", nicks[0])
                         .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint)
-                        .put("retry", !out.noBattles).put("diag", out.diag).put("t", times))
-                    if (!out.noBattles) lastCtx?.let { startRetry(it) }
+                        .put("retry", again).put("diag", out.diag).put("t", times))
+                    if (again) lastCtx?.let { startRetry(it) }
                 }
             }
         } catch (e: Exception) {
@@ -1066,7 +1086,7 @@ class CaptureService : Service() {
             sb.append("nicks=").append(nicks).append(" clans=").append(clans).append(" tag=").append(tag).append(" noClan=").append(noClan).append('\n')
             sb.append("queries=").append(TextUtil.queryVariants(nicks)).append('\n')
             api?.drainNotes()?.takeIf { it.isNotEmpty() }?.let { sb.append("clanapi: ").append(it).append('\n') }
-            sb.append("result=").append(if (out.deck != null) "deck " + out.deck.optString("player") else "choices " + out.choices.joinToString { it.name })
+            sb.append("result=").append(if (out.deck != null) "deck " + out.deck.optString("player") else "choices " + out.choices.joinToString { it.name + String.format(java.util.Locale.US, "(%.2f)", it.score) })
                 .append(" | ").append(out.diag).append(" | ocr ").append(tOcr).append(" ms, find ").append(tFind).append(" ms\n")
             out.deck?.optJSONObject("stats")?.optString("raw")?.let { sb.append("pol: ").append(it).append('\n') }
             sb.append('\n')

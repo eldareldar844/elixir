@@ -23,6 +23,9 @@ import java.util.concurrent.TimeUnit
  * ML Kit умеет: латиница, китайский, японский, корейский, деванагари (офлайн).
  * Кириллицу и арабский ML Kit не умеет, их читает Tesseract (словари скачиваются один раз при первом запуске).
  */
+/** Метка в Result.dbg: полоска пустая (на ней нет ни текста, ни тёмной обводки). */
+const val OCR_BLANK = "blank"
+
 class Ocr(private val dir: File) {
     class Result(
         /** Варианты ника/клана от самого вероятного к менее вероятному (до 3 штук). */
@@ -62,6 +65,8 @@ class Ocr(private val dir: File) {
     private val paddleEl = PaddleRec(File(dir, "paddle_greek"), "greek")
     private val paddleAr = PaddleRec(File(dir, "paddle_arabic"), "arabic", true, "ar")
     private val paddleKo = PaddleRec(File(dir, "paddle_korean"), "korean")
+    // Параллельные проходы Paddle для редких письменностей (см. read)
+    private val extraPool = java.util.concurrent.Executors.newFixedThreadPool(3)
     private val paddleTa = PaddleRec(File(dir, "paddle_tamil"), "tamil")
     private val paddleTe = PaddleRec(File(dir, "paddle_telugu"), "telugu")
     private fun tessDataReady(): Boolean = tessLangs.all { dataFile(it).length() > 100_000 }
@@ -212,7 +217,24 @@ class Ocr(private val dir: File) {
      * retry = повторная попытка по другому кадру: латинскому распознавателю дополнительно отдаём обработанные картинки.
      * full = не останавливаться на латинице (повторное чтение, если по быстрому результату игрок не найден).
      */
+    // Пустая полоска (на кадре клана нет текста): доля тёмных пикселей (обводка букв) в нижних 65% меньше 0,8%.
+    // У настоящей строки клана она от 2,5%, у пустой около 0,2%. Читать из пустоты мусор и ждать по нему сайт незачем.
+    private fun isBlankStrip(strip: Bitmap): Boolean {
+        val w = strip.width; val h = strip.height
+        if (w < 16 || h < 12) return false
+        val px = IntArray(w * h)
+        strip.getPixels(px, 0, w, 0, 0, w, h)
+        val lo = (h * 0.35f).toInt()
+        var dark = 0
+        for (y in lo until h) for (x in 0 until w) {
+            val c = px[y * w + x]
+            if (maxOf(c shr 16 and 255, c shr 8 and 255, c and 255) < 51) dark++
+        }
+        return dark * 1000 < w * (h - lo) * 8
+    }
+
     fun read(strip: Bitmap, retry: Boolean = false, nickLine: Boolean = true, full: Boolean = false): Result {
+        if (!nickLine && isBlankStrip(strip)) return Result(emptyList(), emptyList(), sure = false, fast = false, dbg = OCR_BLANK)
         val big = Bitmap.createScaledBitmap(strip, strip.width * 2, strip.height * 2, true)
         val img = InputImage.fromBitmap(big, 0)
         fun await(t: Task<Text>): String =
@@ -318,44 +340,51 @@ class Ocr(private val dir: File) {
         val anyClean = latOk || maskOk || tessSure || jaKana || koClean || zhHan ||
             (TextUtil.hasDeva(dvT) && !TextUtil.mixedScripts(dvT)) ||
             (tr != null && tr.second >= 60 && TextUtil.isCleanLatin(tr.first) && TextUtil.plausible(tr.first))
-        // Тайский, греческий, тамильский, телугу, иврит, бенгальский. Индийские письмена ML Kit читает как деванагари и часто выдаёт
-        // за него мусор, поэтому проход включается и тогда, когда «деванагари» что-то прочитал.
-        val indicNeeded = !anyClean || TextUtil.hasDeva(dvT)
-        if (indicNeeded && (paddleTh.ready() || paddleEl.ready() || paddleTa.ready() || paddleTe.ready() || tessExtraReady())) {
-            val xs = ArrayList<Pair<String, Int>>()
-            if (!anyClean) {
-                try { paddleTh.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
-                try { paddleEl.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
-            }
-            try { paddleTa.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
-            try { paddleTe.read(strip, nickLine)?.let { xs.add(it) } } catch (_: Throwable) {}
-            var bx = xs.filter { it.second >= 50 && (TextUtil.hasThaiHebGreek(it.first) || TextUtil.hasTamTel(it.first)) }.maxByOrNull { it.second }
+        // Дополнительные проходы (тайский, греческий, тамильский, телугу, арабский, корейский через Paddle; иврит и бенгальский через Tesseract).
+        // Чтобы не тормозить поиск: на повторных кадрах их пропускаем (экран статичен, результат тот же), когда ML Kit уже прочитал иероглифы,
+        // они не нужны, а сами модели идут параллельно, а не друг за другом.
+        val cjkText = TextUtil.hasHan(zhT) || TextUtil.hasKana(jaT) || TextUtil.hasHangul(koT)
+        val extrasOn = !retry && !cjkText
+        // Индийские письмена ML Kit читает как деванагари и часто выдаёт за него мусор, поэтому проход включается и тогда, когда «деванагари» что-то прочитал
+        val indicNeeded = extrasOn && (!anyClean || TextUtil.hasDeva(dvT))
+        val arHint = tr != null && TextUtil.hasArabic(tr.first)
+        val arabicNeeded = extrasOn && (arHint || !anyClean)
+        val koreanNeeded = !retry && (koClean || !anyClean)
+        class XR(val kind: Int, val text: String, val conf: Int)   // kind: 1 тайский/греческий/тамильский/телугу, 2 арабский, 3 корейский
+        fun job(kind: Int, m: PaddleRec) = java.util.concurrent.Callable<XR?> {
+            try { m.read(strip, nickLine)?.let { XR(kind, it.first, it.second) } } catch (_: Throwable) { null }
+        }
+        val jobs = ArrayList<java.util.concurrent.Callable<XR?>>()
+        if (indicNeeded) {
+            if (!anyClean) { if (paddleTh.ready()) jobs.add(job(1, paddleTh)); if (paddleEl.ready()) jobs.add(job(1, paddleEl)) }
+            if (paddleTa.ready()) jobs.add(job(1, paddleTa))
+            if (paddleTe.ready()) jobs.add(job(1, paddleTe))
+        }
+        if (arabicNeeded && paddleAr.ready()) jobs.add(job(2, paddleAr))
+        if (koreanNeeded && paddleKo.ready()) jobs.add(job(3, paddleKo))
+        val xr: List<XR> = if (jobs.isEmpty()) emptyList()
+            else try { extraPool.invokeAll(jobs, 3, TimeUnit.SECONDS).mapNotNull { f -> try { f.get() } catch (_: Throwable) { null } } } catch (_: Throwable) { emptyList() }
+
+        if (indicNeeded) {
+            var bx = xr.filter { it.kind == 1 && it.conf >= 50 && (TextUtil.hasThaiHebGreek(it.text) || TextUtil.hasTamTel(it.text)) }
+                .maxByOrNull { it.conf }?.let { it.text to it.conf }
             if ((bx == null || bx.second < 70) && tessExtraReady()) {
                 val tx = try { tessOnly(strip, retry || full, true) } catch (_: Throwable) { null }
                 if (tx != null && tx.second >= 50 && TextUtil.hasThaiHebGreek(tx.first) && (bx == null || tx.second > bx.second)) bx = tx
             }
             if (bx != null) { xt = bx.first; ordered.add(0, bx.first); extraSure = bx.second >= 70 }
         }
-
         // Арабский: Tesseract читает его слабо на стилизованном шрифте, модель Paddle даёт второе чтение; в поиск идут оба
-        val arHint = tr != null && TextUtil.hasArabic(tr.first)
-        if (arHint || !anyClean) {
-            val pa = try { paddleAr.read(strip, nickLine) } catch (_: Throwable) { null }
-            if (pa != null && pa.second >= 50 && TextUtil.hasArabic(pa.first)) {
-                if (pa.second >= (tr?.second ?: 0)) ordered.add(0, pa.first) else ordered.add(pa.first)
-                if (pa.second >= 75) extraSure = true
-                xt2 = pa.first
-            }
+        xr.firstOrNull { it.kind == 2 && it.conf >= 50 && TextUtil.hasArabic(it.text) }?.let { pa ->
+            if (pa.conf >= (tr?.second ?: 0)) ordered.add(0, pa.text) else ordered.add(pa.text)
+            if (pa.conf >= 75) extraSure = true
+            xt2 = pa.text
         }
-
-        // Корейский: модель Paddle как второе чтение к ML Kit (если тот что-то прочитал или ничего чистого не вышло)
-        if (koClean || !anyClean) {
-            val pk = try { paddleKo.read(strip, nickLine) } catch (_: Throwable) { null }
-            if (pk != null && pk.second >= 55 && TextUtil.hasHangul(pk.first)) {
-                if (koClean) ordered.add(pk.first) else ordered.add(0, pk.first)
-                if (pk.second >= 80) extraSure = true
-                xt3 = pk.first
-            }
+        // Корейский: модель Paddle как второе чтение к ML Kit
+        xr.firstOrNull { it.kind == 3 && it.conf >= 55 && TextUtil.hasHangul(it.text) }?.let { pk ->
+            if (koClean) ordered.add(pk.text) else ordered.add(0, pk.text)
+            if (pk.conf >= 80) extraSure = true
+            xt3 = pk.text
         }
 
         val seen = HashSet<String>()
@@ -396,6 +425,7 @@ class Ocr(private val dir: File) {
         try { paddleEl.close() } catch (_: Throwable) {}
         try { paddleAr.close() } catch (_: Throwable) {}
         try { paddleKo.close() } catch (_: Throwable) {}
+        try { extraPool.shutdownNow() } catch (_: Throwable) {}
         try { paddleTa.close() } catch (_: Throwable) {}
         try { paddleTe.close() } catch (_: Throwable) {}
         synchronized(this) {

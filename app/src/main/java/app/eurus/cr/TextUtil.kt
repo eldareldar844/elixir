@@ -173,7 +173,7 @@ object TextUtil {
      * лишние буквы, поэтому допускаем лишнюю букву с края прочитанного ника (с небольшим штрафом).
      */
     fun nickSim(apiName: String, read: String): Double {
-        var best = sim(apiName, read)
+        var best = maxOf(sim(apiName, read), wildSim(apiName, read) - 0.04)
         val a = cps(core(read))
         if (a.size >= 5) {
             fun sub(from: Int, to: Int): String { val sb = StringBuilder(); for (i in from until to) sb.appendCodePoint(a[i]); return sb.toString() }
@@ -181,6 +181,45 @@ object TextUtil {
             if (a.size >= 7) best = maxOf(best, sim(apiName, sub(1, a.size - 1)) - 0.08)
         }
         return best
+    }
+    /**
+     * Сходство для имён, в которых есть знаки и эмодзи. Каждый такой знак в имени игрока считается «подстановкой»: OCR мог прочитать
+     * вместо него от нуля до двух лишних букв (™ как «TM», © как «O», ⚡ как «I»). Без этого имя из знаков почти не похоже на прочитанное.
+     * Для имён без знаков или с меньше чем тремя буквами возвращает 0 (там работает обычное сравнение).
+     */
+    fun wildSim(apiName: String, read: String): Double {
+        val a = ArrayList<Int>()   // код буквы или -1 для подстановки
+        for (cp in cps(Normalizer.normalize(apiName, Normalizer.Form.NFC))) {
+            val t = Character.getType(cp)
+            if (Character.isWhitespace(cp) || t == Character.NON_SPACING_MARK.toInt() || t == Character.ENCLOSING_MARK.toInt() ||
+                t == Character.COMBINING_SPACING_MARK.toInt() || t == Character.FORMAT.toInt()) continue
+            if (Character.isLetterOrDigit(cp)) { for (ch in skeleton(String(Character.toChars(cp)))) a.add(ch.code) }
+            else if (a.isEmpty() || a.last() != -1) a.add(-1)
+        }
+        val letters = a.count { it != -1 }
+        if (letters < 3 || -1 !in a) return 0.0
+        val b = skeleton(read)
+        val n = a.size; val m = b.length
+        if (m == 0) return 0.0
+        // стоимость в четвертях: ошибка буквы 4, прочитанный знак вместо подстановки 1 (до двух подряд)
+        val dp = Array(n + 1) { IntArray(m + 1) }
+        for (j in 1..m) dp[0][j] = 4 * j
+        for (i in 1..n) {
+            dp[i][0] = if (a[i - 1] == -1) dp[i - 1][0] else dp[i - 1][0] + 4
+            for (j in 1..m) {
+                val best: Int
+                if (a[i - 1] == -1) {
+                    var x = dp[i - 1][j]
+                    x = minOf(x, dp[i - 1][j - 1] + 1)
+                    if (j >= 2) x = minOf(x, dp[i - 1][j - 2] + 2)
+                    best = minOf(x, dp[i][j - 1] + 4)
+                } else {
+                    best = minOf(dp[i - 1][j - 1] + (if (a[i - 1] == b[j - 1].code) 0 else 4), dp[i - 1][j] + 4, dp[i][j - 1] + 4)
+                }
+                dp[i][j] = best
+            }
+        }
+        return maxOf(0.0, 1.0 - dp[n][m].toDouble() / (4.0 * maxOf(letters, m, 1)))
     }
     fun hasCyrArab(s: String) = scriptCount(s, Character.UnicodeScript.CYRILLIC, Character.UnicodeScript.ARABIC) >= 2
 

@@ -27,7 +27,9 @@ class ApiClient(private val token: String) {
                   /** Если игрока нашли по перечитанному нику: какие варианты ника использовались (иначе пусто). */
                   val nicksUsed: List<String> = emptyList(),
                   /** Игрок найден, но у него пустая история боёв (колоды нет). */
-                  val noBattles: Boolean = false)
+                  val noBattles: Boolean = false,
+                  /** Что-то не успело или не ответило (нет времени, сайт недоступен): повтор поиска может помочь. */
+                  val incomplete: Boolean = false)
     class SitePlayer(val name: String, val tag: String, val clanName: String, val banned: Boolean)
     /** cf = сайт просит проверку Cloudflare (игроков нет, нужна ручная проверка). */
     class SiteOut(val players: List<SitePlayer>, val note: String, val cf: Boolean = false)
@@ -77,7 +79,7 @@ class ApiClient(private val token: String) {
                         val why = try { JSONObject(body).optString("reason") + " " + JSONObject(body).optString("message") } catch (_: Exception) { "" }
                         throw RuntimeException("API ${r.code} ${why.trim()} $path".take(120))
                     }
-                    cache[path] = System.currentTimeMillis() to body
+                    if (body.length > 2) cache[path] = System.currentTimeMillis() to body   // пустой ответ («[]») не запоминаем
                     return body
                 }
             } catch (e: java.io.IOException) {
@@ -111,7 +113,7 @@ class ApiClient(private val token: String) {
         if (variants.isEmpty()) return emptyList()
         fun fetch(q: String): List<Pair<Double, JSONObject>> {
             val body = try { getOrNull("/clans?name=${enc(q)}&limit=100") ?: getOrNull("/clans?name=${enc(q)}&limit=10") }
-                catch (e: RuntimeException) { dbgNotes.add("${q.take(10)} -> ${e.message?.take(40)}"); throw e }
+                catch (e: RuntimeException) { if (e.message?.contains("interrupted") != true) dbgNotes.add("${q.take(10)} -> ${e.message?.take(40)}"); throw e }
             if (body == null) { dbgNotes.add("${q.take(10)} -> API 400/404"); return emptyList() }
             val items = JSONObject(body).getJSONArray("items")
             val out = ArrayList<Pair<Double, JSONObject>>()
@@ -215,12 +217,12 @@ class ApiClient(private val token: String) {
         val e0 = err
         if (bestTag == null && members == 0 && e0 != null) throw RuntimeException(e0.cause?.message ?: e0.message ?: Lang.t("e_api"))
         if (bestTag != null) return ClanHit(bestTag, emptyList(), clans.size, members,
-            matched.entries.filter { it.key != bestTag }.sortedByDescending { it.value }.take(4).map { it.key })
+            matched.entries.filter { it.key != bestTag && it.value >= maxOf(0.85, best - 0.06) }.sortedByDescending { it.value }.take(4).map { it.key })
         val sorted = scored.sortedByDescending { it.first }
         // ник прочитан плохо, но в клане с почти точным названием один участник заметно ближе остальных
         if (nicks.any { TextUtil.core(it).length >= 4 } && sorted.isNotEmpty() && sorted[0].second.strong &&
             sorted[0].first >= 0.55 && (sorted.size == 1 || sorted[0].first - sorted[1].first >= 0.15)) {
-            return ClanHit(sorted[0].second.tag, emptyList(), clans.size, members, sorted.drop(1).take(3).map { it.second.tag })
+            return ClanHit(sorted[0].second.tag, emptyList(), clans.size, members, sorted.drop(1).filter { it.first >= maxOf(0.85, sorted[0].first - 0.06) }.take(3).map { it.second.tag })
         }
         val ch = sorted.take(6).map { Choice(it.second.name, it.second.clanName, it.second.tag, it.first) }
         // Ник не читается, но клан найден уверенно (название почти совпало, и такой клан один): показываем его участников.
@@ -283,19 +285,32 @@ class ApiClient(private val token: String) {
     private fun lastDeck(tag: String): JSONObject? {
         val pf = orch.submit(Callable<String?> { try { getOrNull("/players/${enc(tag)}") } catch (_: Exception) { null } })
         val log = JSONArray(get("/players/${enc(tag)}/battlelog"))
-        if (log.length() == 0) return null
-        // Дуэль пропускаем: в ней карты нескольких колод идут одним списком (и это не обычная колода игрока).
-        // Берём самый свежий бой, где у игрока ровно 8 карт и режим не Дуэль; если такого нет, берём первый бой и только его первые 8 карт.
-        var b = log.getJSONObject(0)
-        var me = b.getJSONArray("team").getJSONObject(0)
-        var src = me.getJSONArray("cards")
+        var fromProfile = false
+        var b = JSONObject()
+        var me = JSONObject()
+        var src = JSONArray()
         var picked = false
-        for (j in 0 until log.length()) {
-            val bj = log.getJSONObject(j)
-            val mj = bj.optJSONArray("team")?.optJSONObject(0) ?: continue
-            val cj = mj.optJSONArray("cards") ?: continue
-            val modeJ = (bj.optJSONObject("gameMode")?.optString("name", "") ?: "") + " " + bj.optString("type", "")
-            if (cj.length() == 8 && !modeJ.contains("duel", ignoreCase = true)) { b = bj; me = mj; src = cj; picked = true; break }
+        if (log.length() == 0) {
+            // История боёв пуста (новый аккаунт или бои не попали в журнал): показываем текущую колоду из профиля игрока
+            val prof = try { pf.get(3, TimeUnit.SECONDS)?.let { JSONObject(it) } } catch (_: Exception) { null } ?: return null
+            val cd = prof.optJSONArray("currentDeck")
+            if (cd == null || cd.length() == 0) return null
+            me = JSONObject().put("name", prof.optString("name")).put("clan", prof.optJSONObject("clan"))
+                .put("supportCards", prof.optJSONArray("currentDeckSupportCards"))
+            src = cd; picked = true; fromProfile = true
+        } else {
+            // Дуэль пропускаем: в ней карты нескольких колод идут одним списком (и это не обычная колода игрока).
+            // Берём самый свежий бой, где у игрока ровно 8 карт и режим не Дуэль; если такого нет, берём первый бой и только его первые 8 карт.
+            b = log.getJSONObject(0)
+            me = b.getJSONArray("team").getJSONObject(0)
+            src = me.getJSONArray("cards")
+            for (j in 0 until log.length()) {
+                val bj = log.getJSONObject(j)
+                val mj = bj.optJSONArray("team")?.optJSONObject(0) ?: continue
+                val cj = mj.optJSONArray("cards") ?: continue
+                val modeJ = (bj.optJSONObject("gameMode")?.optString("name", "") ?: "") + " " + bj.optString("type", "")
+                if (cj.length() == 8 && !modeJ.contains("duel", ignoreCase = true)) { b = bj; me = mj; src = cj; picked = true; break }
+            }
         }
         val srcLen = if (picked) src.length() else minOf(src.length(), 8)
         val cards = JSONArray(); var sum = 0; var n = 0
@@ -364,7 +379,7 @@ class ApiClient(private val token: String) {
             .put("stats", stats ?: JSONObject.NULL)
             .put("mode", b.optJSONObject("gameMode")?.optString("name") ?: "")
             .put("avg", if (n > 0) Math.round(sum * 10.0 / n) / 10.0 else JSONObject.NULL)
-            .put("cards", cards).put("towers", towers)
+            .put("cards", cards).put("towers", towers).put("fromProfile", fromProfile)
     }
 
     /** Колода по известному тегу (когда пользователь выбрал игрока из списка). */
@@ -459,7 +474,7 @@ class ApiClient(private val token: String) {
         return if (n.length < 3) "" else n + "|" + TextUtil.skeleton(clans.firstOrNull() ?: "")
     }
 
-    private class Round(val tag: String?, val choices: List<Choice>, val diag: List<String>, val cf: Boolean, val alts: List<String> = emptyList())
+    private class Round(val tag: String?, val choices: List<Choice>, val diag: List<String>, val cf: Boolean, val alts: List<String> = emptyList(), val incomplete: Boolean = false)
 
     /**
      * Один круг поиска игрока: клан и сайт идут параллельно, побеждает первый уверенный ответ.
@@ -477,6 +492,7 @@ class ApiClient(private val token: String) {
         val haveClan = clanTag != null || clan0.isNotEmpty()
         val winner = AtomicReference<String?>(null)
         val cfFlag = AtomicBoolean(false)
+        val siteFail = AtomicBoolean(false)
         val clanErr = AtomicReference<Exception?>(null)
         val fatal = AtomicReference<Exception?>(null)
         val alts = java.util.Collections.synchronizedList(ArrayList<String>())  // запасные игроки (тёзки), если у главного нет колоды
@@ -523,6 +539,7 @@ class ApiClient(private val token: String) {
                 if (out == null || out.cf) {
                     val isCf = out != null && out.cf
                     cfFlag.set(isCf)
+                    siteFail.set(true)
                     diag.add(Lang.t(if (isCf) "d_cf" else "d_nosite"))
                     // Путь 3 (запасной): ник среди топа Path of Legends
                     val t = nicks.firstOrNull()?.let { findTagByNick(it) }
@@ -534,7 +551,7 @@ class ApiClient(private val token: String) {
                     if (top != null && top.sim >= TextUtil.threshold(nicks[0], 0.8) &&
                         (ranked.size == 1 || top.total - ranked[1].total >= 0.12)) {
                         winner.compareAndSet(null, top.p.tag)
-                        for (r in ranked.drop(1).take(3)) if (r.sim >= TextUtil.threshold(nicks[0], 0.8) - 0.1) alts.add(r.p.tag)
+                        for (r in ranked.drop(1).take(3)) if (r.sim >= maxOf(0.85, top.sim - 0.06)) alts.add(r.p.tag)
                     } else {
                         for (r in ranked.take(6)) if (r.sim >= 0.6) choices.add(Choice(r.p.name, r.p.clanName, r.p.tag, r.total))
                     }
@@ -561,7 +578,7 @@ class ApiClient(private val token: String) {
         if (winner.get() == null && ch.isEmpty() && ce != null) throw (ce as? RuntimeException ?: RuntimeException(ce.message ?: Lang.t("e_api")))
         val dg = synchronized(diag) { ArrayList(diag) }
         if (late && winner.get() == null) dg.add(Lang.t("d_late"))
-        return Round(winner.get(), ch, dg, cfFlag.get(), synchronized(alts) { ArrayList(alts) })
+        return Round(winner.get(), ch, dg, cfFlag.get(), synchronized(alts) { ArrayList(alts) }, late || siteFail.get())
     }
 
     /**
@@ -588,6 +605,7 @@ class ApiClient(private val token: String) {
         var cf = r1.cf
         var used: List<String> = emptyList()
         var alts: List<String> = r1.alts
+        var incomplete = r1.incomplete
         if (tag == null && more != null) {
             val left = searchDeadline - System.currentTimeMillis()
             if (left > 2500) {
@@ -599,6 +617,7 @@ class ApiClient(private val token: String) {
                     diag = diag + r2.diag
                     cf = cf || r2.cf
                     if (r2.tag != null || r2.choices.isNotEmpty()) { tag = r2.tag; found = r2.choices; used = allN; alts = r2.alts }
+                    incomplete = incomplete || r2.incomplete
                 }
             }
         }
@@ -617,6 +636,6 @@ class ApiClient(private val token: String) {
         if (tag != null && deck == null) dg.add(Lang.t("err_nobattles"))
         val real = found.filter { !it.roster }.sortedByDescending { it.score }.distinctBy { it.tag }.take(4)
         val uniq = if (real.isNotEmpty()) real else found.filter { it.roster }.distinctBy { it.tag }.take(12)
-        return Outcome(deck, if (deck != null) emptyList() else uniq, dg.joinToString(" · "), cf, used, tag != null && deck == null)
+        return Outcome(deck, if (deck != null) emptyList() else uniq, dg.joinToString(" · "), cf, used, tag != null && deck == null, incomplete)
     }
 }
