@@ -153,6 +153,7 @@ object Lang {
         "d_tag" to ("тег клана #%s: игроков %d" to "clan tag #%s: %d players"),
         "d_nosite" to ("сайт недоступен" to "site unavailable"),
         "d_late" to ("не уложились во время поиска" to "ran out of search time"),
+        "d_numbad" to ("число на экране (%d) не совпало с найденным игроком" to "the number on screen (%d) does not match the found player"),
         "d_cf" to ("сайт: нужна проверка" to "site: verification needed"),
         "e_net" to ("нет связи с сервером API (%s)" to "no connection to the API server (%s)"),
         "e_drop" to ("обрыв" to "dropped"),

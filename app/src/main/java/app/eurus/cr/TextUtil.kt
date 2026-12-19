@@ -221,6 +221,7 @@ object TextUtil {
         }
         return maxOf(0.0, 1.0 - dp[n][m].toDouble() / (4.0 * maxOf(letters, m, 1)))
     }
+    fun hasLatinLetters(s: String): Boolean = s.codePoints().anyMatch { Character.isLetter(it) && Character.UnicodeScript.of(it) == Character.UnicodeScript.LATIN }
     fun hasCyrArab(s: String) = scriptCount(s, Character.UnicodeScript.CYRILLIC, Character.UnicodeScript.ARABIC) >= 2
 
     private fun isLatinLike(s: String): Boolean =
@@ -245,10 +246,10 @@ object TextUtil {
     fun clanSim(apiName: String, read: String): Double {
         val full = sim(apiName, read)
         val fam = HashSet<String>()
-        read.codePoints().forEach { cp -> if (Character.isLetter(cp)) fam.add(scriptFam(cp)) }
+        read.codePoints().forEach { cp -> if (Character.isLetter(cp)) { val f = scriptFam(cp); if (f != "COMMON" && f != "INHERITED") fam.add(f) } }
         if (fam.isEmpty()) return full
         val sb = StringBuilder()
-        apiName.codePoints().forEach { cp -> if (!Character.isLetter(cp) || scriptFam(cp) in fam) sb.appendCodePoint(cp) }
+        apiName.codePoints().forEach { cp -> if (!Character.isLetter(cp) || scriptFam(cp) in fam || scriptFam(cp) == "COMMON" || scriptFam(cp) == "INHERITED") sb.appendCodePoint(cp) }
         val proj = sb.toString().trim()
         if (core(proj).length < 3 || proj == apiName) return full
         return maxOf(full, sim(proj, read) - 0.05)
@@ -258,7 +259,8 @@ object TextUtil {
         for (cp in cps(s)) {
             if (!Character.isLetter(cp)) continue
             val sc = Character.UnicodeScript.of(cp)
-            if (sc == Character.UnicodeScript.LATIN) continue
+            // «общие» знаки (например, знак долгого звука «ー» в катакане) не считаются отдельной письменностью
+            if (sc == Character.UnicodeScript.LATIN || sc == Character.UnicodeScript.COMMON || sc == Character.UnicodeScript.INHERITED) continue
             fam.add(if (sc == Character.UnicodeScript.HIRAGANA || sc == Character.UnicodeScript.KATAKANA || sc == Character.UnicodeScript.HAN) "ja" else sc.name)
         }
         return fam.size >= 2

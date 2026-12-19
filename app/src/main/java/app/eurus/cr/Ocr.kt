@@ -66,16 +66,18 @@ class Ocr(private val dir: File) {
     private val paddleAr = PaddleRec(File(dir, "paddle_arabic"), "arabic", true, "ar")
     private val paddleKo = PaddleRec(File(dir, "paddle_korean"), "korean")
     // Параллельные проходы Paddle для редких письменностей (см. read)
-    private val extraPool = java.util.concurrent.Executors.newFixedThreadPool(3)
+    private val extraPool = java.util.concurrent.Executors.newFixedThreadPool(4)
     private val paddleTa = PaddleRec(File(dir, "paddle_tamil"), "tamil")
     private val paddleTe = PaddleRec(File(dir, "paddle_telugu"), "telugu")
+    // Китайская модель Paddle читает и японский (кану и иероглифы); весит 81 МБ, загружается в память только при первом использовании
+    private val paddleZh = PaddleRec(File(dir, "paddle_chinese"), "chinese", false, "ch")
     private fun tessDataReady(): Boolean = tessLangs.all { dataFile(it).length() > 100_000 }
     private fun tessExtraReady(): Boolean = (tessExtraLangs + "eng").all { dataFile(it).length() > minSize(it) }
 
     /** Готов хотя бы один распознаватель кириллицы: Paddle (основной) или Tesseract (запасной, нужен для арабского). */
     fun tessReady(): Boolean = paddle.ready() || tessDataReady()
 
-    /** Скачивает модели и словари: Tesseract (кириллица, арабский, иврит) и Paddle (кириллица, тайский, греческий, арабский, корейский, тамильский, телугу); около 75 МБ, один раз. Вызывать не из главного потока. */
+    /** Скачивает модели и словари: Tesseract (кириллица, арабский, иврит) и Paddle (кириллица, тайский, греческий, арабский, корейский, тамильский, телугу); около 155 МБ, один раз. Вызывать не из главного потока. */
     fun ensureTessData() {
         try { paddle.ensureFiles() } catch (_: Throwable) {}
         try { paddleTh.ensureFiles() } catch (_: Throwable) {}
@@ -84,6 +86,7 @@ class Ocr(private val dir: File) {
         try { paddleKo.ensureFiles() } catch (_: Throwable) {}
         try { paddleTa.ensureFiles() } catch (_: Throwable) {}
         try { paddleTe.ensureFiles() } catch (_: Throwable) {}
+        try { paddleZh.ensureFiles() } catch (_: Throwable) {}
         val http = OkHttpClient.Builder().callTimeout(120, TimeUnit.SECONDS).build()
         for (lang in tessLangs + tessExtraLangs) {
             val f = dataFile(lang)
@@ -217,6 +220,31 @@ class Ocr(private val dir: File) {
      * retry = повторная попытка по другому кадру: латинскому распознавателю дополнительно отдаём обработанные картинки.
      * full = не останавливаться на латинице (повторное чтение, если по быстрому результату игрок не найден).
      */
+    /** Число под строкой клана (кубки или медали соперника) или null, если его не видно. */
+    fun readNumber(strip: Bitmap): Int? {
+        val w = strip.width; val h = strip.height
+        if (w < 16 || h < 12) return null
+        val px = IntArray(w * h)
+        strip.getPixels(px, 0, w, 0, 0, w, h)
+        var dark = 0
+        for (c in px) if (maxOf(c shr 16 and 255, c shr 8 and 255, c and 255) < 51) dark++
+        if (dark * 1000 < w * h * 6) return null          // нет тёмной обводки: цифр в полоске нет
+        val big = Bitmap.createScaledBitmap(strip, w * 3, h * 3, true)
+        val mask = colorMask(strip, false)                // белые цифры
+        val texts = ArrayList<String>()
+        try { texts.add(Tasks.await(latin.process(InputImage.fromBitmap(big, 0)), 3, TimeUnit.SECONDS).text) } catch (_: Exception) {}
+        try { texts.add(Tasks.await(latin.process(InputImage.fromBitmap(mask, 0)), 3, TimeUnit.SECONDS).text) } catch (_: Exception) {}
+        big.recycle(); mask.recycle()
+        var best = ""
+        for (t in texts) for (m in Regex("[0-9OoIlSsBZ]{1,5}").findAll(t)) {
+            if (m.value.none { it.isDigit() }) continue
+            val s = m.value.map { when (it) { 'O', 'o' -> '0'; 'I', 'l' -> '1'; 'S', 's' -> '5'; 'B' -> '8'; 'Z' -> '2'; else -> it } }.joinToString("")
+            if (s.length > best.length) best = s
+        }
+        val n = best.toIntOrNull() ?: return null
+        return if (n in 0..15000) n else null
+    }
+
     // Пустая полоска (на кадре клана нет текста): доля тёмных пикселей (обводка букв) в нижних 65% меньше 0,8%.
     // У настоящей строки клана она от 2,5%, у пустой около 0,2%. Читать из пустоты мусор и ждать по нему сайт незачем.
     private fun isBlankStrip(strip: Bitmap): Boolean {
@@ -336,6 +364,7 @@ class Ocr(private val dir: File) {
         var xt = ""
         var xt2 = ""
         var xt3 = ""
+        var xt4 = ""
         var extraSure = false
         val anyClean = latOk || maskOk || tessSure || jaKana || koClean || zhHan ||
             (TextUtil.hasDeva(dvT) && !TextUtil.mixedScripts(dvT)) ||
@@ -349,8 +378,10 @@ class Ocr(private val dir: File) {
         val indicNeeded = extrasOn && (!anyClean || TextUtil.hasDeva(dvT))
         val arHint = tr != null && TextUtil.hasArabic(tr.first)
         val arabicNeeded = extrasOn && (arHint || !anyClean)
-        val koreanNeeded = !retry && (koClean || !anyClean)
-        class XR(val kind: Int, val text: String, val conf: Int)   // kind: 1 тайский/греческий/тамильский/телугу, 2 арабский, 3 корейский
+        val koreanNeeded = !retry && (koClean || (!anyClean && !cjkText))
+        // Ни один распознаватель ничего не прочитал (короткие ники из каны ML Kit часто пропускает): китайская модель Paddle читает и японский
+        val chineseNeeded = !retry && !anyClean && !cjkText
+        class XR(val kind: Int, val text: String, val conf: Int)   // kind: 1 тайский/греческий/тамильский/телугу, 2 арабский, 3 корейский, 4 китайский/японский
         fun job(kind: Int, m: PaddleRec) = java.util.concurrent.Callable<XR?> {
             try { m.read(strip, nickLine)?.let { XR(kind, it.first, it.second) } } catch (_: Throwable) { null }
         }
@@ -362,11 +393,13 @@ class Ocr(private val dir: File) {
         }
         if (arabicNeeded && paddleAr.ready()) jobs.add(job(2, paddleAr))
         if (koreanNeeded && paddleKo.ready()) jobs.add(job(3, paddleKo))
+        if (chineseNeeded && paddleZh.ready()) jobs.add(job(4, paddleZh))
         val xr: List<XR> = if (jobs.isEmpty()) emptyList()
             else try { extraPool.invokeAll(jobs, 3, TimeUnit.SECONDS).mapNotNull { f -> try { f.get() } catch (_: Throwable) { null } } } catch (_: Throwable) { emptyList() }
 
         if (indicNeeded) {
-            var bx = xr.filter { it.kind == 1 && it.conf >= 50 && (TextUtil.hasThaiHebGreek(it.text) || TextUtil.hasTamTel(it.text)) }
+            var bx = xr.filter { it.kind == 1 && it.conf >= 50 && (TextUtil.hasThaiHebGreek(it.text) ||
+                    (TextUtil.hasTamTel(it.text) && it.conf >= 65 && !TextUtil.hasLatinLetters(it.text))) }
                 .maxByOrNull { it.conf }?.let { it.text to it.conf }
             if ((bx == null || bx.second < 70) && tessExtraReady()) {
                 val tx = try { tessOnly(strip, retry || full, true) } catch (_: Throwable) { null }
@@ -386,14 +419,20 @@ class Ocr(private val dir: File) {
             if (pk.conf >= 80) extraSure = true
             xt3 = pk.text
         }
+        // Китайский/японский: идёт последним и ставится первым, раз остальные ничего внятного не прочитали
+        xr.firstOrNull { it.kind == 4 && it.conf >= 55 && (TextUtil.hasHan(it.text) || TextUtil.hasKana(it.text)) }?.let { pz ->
+            ordered.add(0, pz.text)
+            if (pz.conf >= 80) extraSure = true
+            xt4 = pz.text
+        }
 
         val seen = HashSet<String>()
         val unique = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }
         // непохожее на ник (сплошные знаки) уходит в конец списка
         val cands = finish(unique.filter { TextUtil.plausible(it) } + unique.filter { !TextUtil.plausible(it) }, nickLine, 6)
-        val raw = listOf(lat, maskT, zhT, jaT, koT, dvT, tr?.first.orEmpty(), xt, xt2, xt3).filter { it.isNotBlank() }
+        val raw = listOf(lat, maskT, zhT, jaT, koT, dvT, tr?.first.orEmpty(), xt, xt2, xt3, xt4).filter { it.isNotBlank() }
         val dbg = dbgHead + " zh=[$zhT] ja=[$jaT] ko=[$koT] dv=[$dvT]" + (if (tr != null && te == null) " tess=[${tr.first}]/${tr.second}" else "") +
-            (if (xt.isNotEmpty()) " thhebel=[$xt]" else "") + (if (xt2.isNotEmpty()) " arab=[$xt2]" else "") + (if (xt3.isNotEmpty()) " kor=[$xt3]" else "")
+            (if (xt.isNotEmpty()) " thhebel=[$xt]" else "") + (if (xt2.isNotEmpty()) " arab=[$xt2]" else "") + (if (xt3.isNotEmpty()) " kor=[$xt3]" else "") + (if (xt4.isNotEmpty()) " zhp=[$xt4]" else "")
         return Result(cands, raw, tessSure || latSure || extraSure, dbg = dbg)
     }
 
@@ -428,6 +467,7 @@ class Ocr(private val dir: File) {
         try { extraPool.shutdownNow() } catch (_: Throwable) {}
         try { paddleTa.close() } catch (_: Throwable) {}
         try { paddleTe.close() } catch (_: Throwable) {}
+        try { paddleZh.close() } catch (_: Throwable) {}
         synchronized(this) {
             try { api?.recycle() } catch (_: Throwable) {}; api = null
             try { apiX?.recycle() } catch (_: Throwable) {}; apiX = null

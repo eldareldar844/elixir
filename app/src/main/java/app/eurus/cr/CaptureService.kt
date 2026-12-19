@@ -84,7 +84,8 @@ class CaptureService : Service() {
     @Volatile private var searchDeadline = Long.MAX_VALUE // до какого момента ищем игрока в текущем поиске
     @Volatile private var retryGen = 0          // увеличивается при каждом новом поиске: старые фоновые повторы останавливаются
     @Volatile private var retryActive = false
-    private class RetryCtx(val nicks: List<String>, val clans: List<String>, val noClan: Boolean, val clanTag: String?)
+    private class RetryCtx(val nicks: List<String>, val clans: List<String>, val noClan: Boolean, val clanTag: String?, val shown: Int? = null)
+    @Volatile private var lastNum: Int? = null   // число под кланом, прочитанное в последнем поиске (для debug.txt)
     @Volatile private var lastCtx: RetryCtx? = null
     @Volatile private var noClanSearch = false // у игрока нет клана: сайт единственный путь, ждём его до конца потолка
     @Volatile private var warmTs = 0L          // когда пропуск Cloudflare в последний раз подтверждён
@@ -739,10 +740,10 @@ class CaptureService : Service() {
 
     private val busy = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    private class Frame(val nick: Bitmap, val clan: Bitmap, val noBadge: Boolean)
+    private class Frame(val nick: Bitmap, val clan: Bitmap, val noBadge: Boolean, val num: Bitmap? = null)
 
     // Один кадр экрана -> полоски ника и клана (+ есть ли значок клана)
-    private fun grabStrips(): Frame? {
+    private fun grabStrips(withNum: Boolean = false): Frame? {
         val bmp = acquireBitmap() ?: return null
         val sw = bmp.width; val sh = bmp.height
         val x = (region[0] * sw).toInt(); val y = (region[1] * sh).toInt()
@@ -750,13 +751,20 @@ class CaptureService : Service() {
         val ch = ((region[3] - region[1]) * sh).toInt().coerceAtLeast(10)
         val crop = Bitmap.createBitmap(bmp, x, y, minOf(cw, sw - x), minOf(ch, sh - y))
         val noBadge = badgeEmpty(bmp, sw, sh)
+        // Число (кубки или медали) стоит сразу под строкой клана: берём полоску ниже рамки, левую половину по ширине
+        val num: Bitmap? = if (withNum) try {
+            val nw = (cw * 0.5f).toInt().coerceAtLeast(10)
+            val ny = (y + ch - ch * 0.05f).toInt()
+            val nh = (ch * 0.62f).toInt().coerceAtLeast(10)
+            if (x + nw <= sw && ny + nh <= sh) Bitmap.createBitmap(bmp, x, ny, nw, nh) else null
+        } catch (_: Throwable) { null } else null
         bmp.recycle()
         // Верхняя половина области = ник, нижняя = клан («Не в клане» у игрока без клана)
         val half = splitRow(crop).coerceIn(1, maxOf(1, crop.height - 1))
         val nickStrip = Bitmap.createBitmap(crop, 0, 0, crop.width, half)
         val clanStrip = Bitmap.createBitmap(crop, 0, half, crop.width, (crop.height - half).coerceAtLeast(1))
         crop.recycle()
-        return Frame(nickStrip, clanStrip, noBadge)
+        return Frame(nickStrip, clanStrip, noBadge, num)
     }
 
     // Строка, по которой область делится на ник (сверху) и клан (снизу): середина самой широкой «пустой» полосы между двумя строками текста.
@@ -872,7 +880,7 @@ class CaptureService : Service() {
                         searchDeadline = sd
                         noClanSearch = c.clans.isEmpty() && c.clanTag == null
                         val out = try {
-                            api!!.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null) { q, ok -> siteSearch(q, ok) }
+                            api!!.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null, c.shown) { q, ok -> siteSearch(q, ok) }
                         } catch (e: Exception) {
                             val m = e.message ?: ""
                             if (m.startsWith("API 401") || m.startsWith("API 403")) return@Runnable  // токен или IP не подходят: повторять бессмысленно
@@ -936,11 +944,12 @@ class CaptureService : Service() {
             var prevRaw: Set<String>? = null
             var fastClan = false
             var clanBlank = false   // полоска клана пустая: клана нет или он не на кадре
+            var shownNum: Int? = null   // число под кланом (кубки или медали)
             val dbgOn = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
             val dbg = StringBuilder()
             // До трёх кадров: следующий берём, только если ник прочитан неуверенно
             for (attempt in 0 until 3) {
-                val fr = grabStrips()
+                val fr = grabStrips(shownNum == null)
                 if (fr == null) {
                     if (!gotFrame) {
                         Stats.report(this, 0, 0, Stats.R_NR)
@@ -956,6 +965,7 @@ class CaptureService : Service() {
                 val needClan = attempt == 0 || (clanLists.all { it.isEmpty() } && !TextUtil.isNoClan(clanRaw))
                 val clanF = if (needClan) ioPool.submit(java.util.concurrent.Callable { ocr.read(fr.clan, retry, false) }) else null
                 val nickR = ocr.read(fr.nick, retry, true)
+                if (shownNum == null && fr.num != null) shownNum = try { ocr.readNumber(fr.num) } catch (_: Throwable) { null }
                 // ник уверенный: клан ждём недолго, иначе поиск стартует без него (тогда сайт пойдёт сразу)
                 var clanLate = false
                 val clanR = try { clanF?.get(if (nickR.sure) 2_500L else 6_000L, TimeUnit.MILLISECONDS) } catch (_: Exception) { clanLate = true; clanF?.cancel(true); null }
@@ -964,7 +974,7 @@ class CaptureService : Service() {
                     if (clanR != null) dbg.append("#${attempt + 1} clan: ${clanR.dbg}\n")
                     if (attempt == 0) { saveDbg(fr.nick, "eurus_nick_$t0.png"); saveDbg(fr.clan, "eurus_clan_$t0.png") }
                 }
-                fr.nick.recycle(); if (!clanLate) fr.clan.recycle() // если распознаватель ещё читает полоску клана, её не трогаем
+                fr.num?.recycle(); fr.nick.recycle(); if (!clanLate) fr.clan.recycle() // если распознаватель ещё читает полоску клана, её не трогаем
                 // повторный кадр дал те же варианты, что и предыдущий: ещё один ничего не изменит
                 val rawSk = nickR.raw.map { TextUtil.skeleton(it) }.toSet()
                 val same = attempt > 0 && prevRaw != null && rawSk == prevRaw
@@ -999,13 +1009,14 @@ class CaptureService : Service() {
             val sd = maxOf(t0 + SEARCH_BUDGET_MS, System.currentTimeMillis() + 4_000L)
             searchDeadline = sd
             noClanSearch = clans.isEmpty() && clanTag == null
-            lastCtx = RetryCtx(nicks, clans, noClan, clanTag)
+            lastCtx = RetryCtx(nicks, clans, noClan, clanTag, shownNum)
+            lastNum = shownNum
             val nicksNow = nicks
             val clansNow = clans
             // клан читался быстро (только латиница) или не прочитан совсем: заново всеми распознавателями, там могут быть иероглифы или кириллица
             val doClan = !noClan && clanTag == null && !clanBlank && (fastClan || clans.isEmpty())
             val moreF = if (fastNick || doClan) ioPool.submit(java.util.concurrent.Callable<ApiClient.Extra> { rereadAll(nicksNow, clansNow, fastNick, doClan) }) else null
-            val out = api!!.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF) { q, ok -> siteSearch(q, ok) }
+            val out = api!!.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF, shownNum) { q, ok -> siteSearch(q, ok) }
             moreF?.cancel(false)
             if (out.nicksUsed.isNotEmpty()) nicks = out.nicksUsed
             val times = JSONObject().put("ocr", tOcr).put("find", System.currentTimeMillis() - t1)
@@ -1076,7 +1087,7 @@ class CaptureService : Service() {
             val sb = StringBuilder()
             sb.append("== ").append(java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())).append(" v").append(Access.versionName(this)).append('\n')
             sb.append(ocrLog)
-            sb.append("nicks=").append(nicks).append(" clans=").append(clans).append(" tag=").append(tag).append(" noClan=").append(noClan).append('\n')
+            sb.append("nicks=").append(nicks).append(" clans=").append(clans).append(" tag=").append(tag).append(" noClan=").append(noClan).append(" num=").append(lastNum).append('\n')
             sb.append("queries=").append(TextUtil.queryVariants(nicks)).append('\n')
             api?.drainNotes()?.takeIf { it.isNotEmpty() }?.let { sb.append("clanapi: ").append(it).append('\n') }
             sb.append("result=").append(if (out.deck != null) "deck " + out.deck.optString("player") else "choices " + out.choices.joinToString { it.name + String.format(java.util.Locale.US, "(%.2f)", it.score) })

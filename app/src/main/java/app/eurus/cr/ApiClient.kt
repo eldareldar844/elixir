@@ -474,6 +474,24 @@ class ApiClient(private val token: String) {
         return if (n.length < 3) "" else n + "|" + TextUtil.skeleton(clans.firstOrNull() ?: "")
     }
 
+    // Число под строкой клана на экране: кубки лестницы показываются так: до 14000 как есть, от 14000 до 14500 минус 14000, от 14500 до 15000
+    // минус 14500; в лиге это медали (до 4000). true или false, если число подходит или нет; null, если сверять нечем.
+    private fun numberFits(n: Int, stats: JSONObject?): Boolean? {
+        if (stats == null) return null
+        val t = stats.optInt("trophies", -1); val med = stats.optInt("medals", -1); val league = stats.optInt("league", 0)
+        if (t < 0 && med < 0) return null
+        val tol = 60   // профиль может опережать экран на матч-два
+        if (t >= 0) {
+            val shownT = if (t < 14000) t else if (t < 14500) t - 14000 else t - 14500
+            if (Math.abs(shownT - n) <= tol) return true
+        }
+        if (n <= 4000) {
+            if (med >= 0 && Math.abs(med - n) <= tol) return true
+            if (med < 0 && league > 0) return null   // игрок в лиге, а медалей в профиле нет: сверить нечем
+        }
+        return false
+    }
+
     private class Round(val tag: String?, val choices: List<Choice>, val diag: List<String>, val cf: Boolean, val alts: List<String> = emptyList(), val incomplete: Boolean = false)
 
     /**
@@ -589,14 +607,15 @@ class ApiClient(private val token: String) {
      * игрок не найден и время осталось, поиск повторяется с ними в том же вызове.
      */
     fun lookup(nicks: List<String>, clans: List<String>, noClan: Boolean, clanTag: String?,
-               searchDeadline: Long, finalDeadline: Long, more: Future<Extra>?,
+               searchDeadline: Long, finalDeadline: Long, more: Future<Extra>?, shown: Int?,
                site: (List<String>, (List<SitePlayer>) -> Boolean) -> SiteOut?): Outcome {
         hardDeadline = finalDeadline
         cancelled = false
         val ckey = cacheKey(nicks, clans)
         if (ckey.isNotEmpty()) tagCache[ckey]?.let { t ->
             val d = try { lastDeck(t) } catch (_: Exception) { null }
-            if (d != null) return Outcome(d, emptyList(), Lang.t("d_mem"))
+            if (d != null && (shown == null || numberFits(shown, d.optJSONObject("stats")) != false)) return Outcome(d, emptyList(), Lang.t("d_mem"))
+            if (d != null) tagCache.remove(ckey)   // число на экране не совпало: запомненный игрок не тот
         }
         val r1 = round(nicks, clans, noClan, clanTag, searchDeadline, site)
         var tag = r1.tag
@@ -628,11 +647,29 @@ class ApiClient(private val token: String) {
             val d = try { lastDeck(a) } catch (_: Exception) { null }
             if (d != null) { deck = d; tag = a; break }
         }
-        if (deck != null && tag != null && ckey.isNotEmpty()) {
+        // Проверка по числу под кланом (кубки или медали): если у найденного игрока такого числа быть не может, это не тот игрок
+        var numNote: String? = null
+        var verified = false
+        if (shown != null && deck != null) {
+            val ok = numberFits(shown, deck.optJSONObject("stats"))
+            if (ok == false) {
+                val bad = tag
+                var d2: JSONObject? = null; var t2: String? = null
+                for (a in alts) {
+                    if (a == bad) continue
+                    val d = try { lastDeck(a) } catch (_: Exception) { null } ?: continue
+                    if (numberFits(shown, d.optJSONObject("stats")) != false) { d2 = d; t2 = a; break }
+                }
+                if (d2 != null) { deck = d2; tag = t2; verified = true }
+                else { numNote = Lang.t("d_numbad", shown); deck = null; tag = null }
+            } else verified = ok == true
+        }
+        if (deck != null && tag != null && ckey.isNotEmpty() && (shown == null || verified)) {
             if (tagCache.size > 200) tagCache.clear()
             tagCache[ckey] = tag
         }
         val dg = ArrayList(diag)
+        if (numNote != null) dg.add(numNote)
         if (tag != null && deck == null) dg.add(Lang.t("err_nobattles"))
         val real = found.filter { !it.roster }.sortedByDescending { it.score }.distinctBy { it.tag }.take(4)
         val uniq = if (real.isNotEmpty()) real else found.filter { it.roster }.distinctBy { it.tag }.take(12)
