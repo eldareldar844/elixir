@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
@@ -13,6 +14,8 @@ import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
 import android.text.SpannableString
@@ -28,6 +31,7 @@ import android.webkit.CookieManager
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -49,6 +53,17 @@ class MainActivity : Activity() {
     private lateinit var subStatus: TextView
     private lateinit var areaStatus: TextView
     private lateinit var cfStatus: TextView
+    private lateinit var modelStatus: TextView
+    private lateinit var modelBar: ProgressBar
+    private lateinit var modelBtn: TextView
+    private val uiH = Handler(Looper.getMainLooper())
+    private val modelDir by lazy { java.io.File(filesDir, "tess") }
+    private val modelTick = object : Runnable {
+        override fun run() {
+            refreshModels()
+            if (Models.running) uiH.postDelayed(this, 300)
+        }
+    }
 
     // ---------- заготовки интерфейса ----------
     private fun shape(fill: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 0): GradientDrawable =
@@ -112,6 +127,69 @@ class MainActivity : Activity() {
         toast(Lang.t("toast_copied"))
     }
 
+    // ---------- модели распознавания текста ----------
+    private fun modelCard(): LinearLayout {
+        val c = card()
+        c.addView(heading(Lang.t("m_title")))
+        modelStatus = TextView(this).apply { textSize = 13.5f; setPadding(0, dp(5), 0, 0) }
+        c.addView(modelStatus)
+        modelBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progressTintList = ColorStateList.valueOf(cyan)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(10) }
+        }
+        c.addView(modelBar)
+        c.addView(note(Lang.t("m_note")))
+        modelBtn = button(Lang.t("m_btn"), true) {
+            if (Models.running) Models.stop()
+            else {
+                Models.start(modelDir)
+                uiH.removeCallbacks(modelTick); uiH.post(modelTick)
+            }
+        }
+        c.addView(modelBtn)
+        refreshModels()
+        return c
+    }
+
+    private fun refreshModels() {
+        val all = Models.items(modelDir)
+        val ready = all.count { it.ready() }
+        val core = all.filter { it.core }.all { it.ready() }
+        if (Models.running) {
+            modelBar.visibility = View.VISIBLE
+            val total = Models.totalBytes; val done = Models.doneBytes
+            if (Models.current.isEmpty() || total <= 0) {
+                modelBar.isIndeterminate = true
+                modelStatus.text = Lang.t("m_prep")
+            } else {
+                modelBar.isIndeterminate = false
+                modelBar.progress = (done * 1000 / total).toInt().coerceIn(0, 990)
+                modelStatus.text = Lang.t("m_prog", Models.mb(done), Models.mb(total), (done * 100 / total).toInt().coerceIn(0, 99)) +
+                    "\n" + Lang.t("m_cur", Models.current)
+            }
+            modelStatus.setTextColor(Color.WHITE)
+            modelBtn.text = Lang.t("m_cancel").uppercase()
+            modelBtn.visibility = View.VISIBLE
+        } else {
+            modelBar.visibility = View.GONE
+            modelBar.isIndeterminate = false
+            if (ready == all.size) {
+                modelStatus.text = Lang.t("m_all")
+                modelStatus.setTextColor(Color.parseColor("#4ADE80"))
+                modelBtn.visibility = View.GONE
+            } else {
+                var s = Lang.t("m_state", ready, all.size)
+                if (!core) s += "\n" + Lang.t("m_core_need")
+                if (Models.failed > 0) s += "\n" + Lang.t("m_err", Models.failed) else if (Models.stopped) s += "\n" + Lang.t("m_stopped")
+                modelStatus.text = s
+                modelStatus.setTextColor(Color.parseColor(if (core) "#FFB84D" else "#FF6B7A"))
+                modelBtn.text = Lang.t(if (ready == 0) "m_btn" else "m_btn_more").uppercase()
+                modelBtn.visibility = View.VISIBLE
+            }
+        }
+    }
+
     // ---------- экран ----------
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -166,6 +244,9 @@ class MainActivity : Activity() {
         })
         head.addView(titles)
         col.addView(head)
+
+        val modelsCard = modelCard()
+        if (!Models.allReady(modelDir)) col.addView(modelsCard)
 
         // режим игры: Кубки / Лига / Турнир
         val modeCard = card()
@@ -252,6 +333,7 @@ class MainActivity : Activity() {
             setOnClickListener { copy("ip", Config.PROXY_IP) }
         })
         col.addView(tokCard)
+        if (Models.allReady(modelDir)) col.addView(modelsCard)
 
         // проверка RoyaleApi (Cloudflare)
         val cfCard = card()
@@ -422,6 +504,13 @@ class MainActivity : Activity() {
         super.onResume()
         refreshUi()
         Access.refresh(this) { refreshUi() }
+        refreshModels()
+        if (Models.running) { uiH.removeCallbacks(modelTick); uiH.post(modelTick) }
+    }
+
+    override fun onPause() {
+        uiH.removeCallbacks(modelTick)
+        super.onPause()
     }
 
     private fun refreshUi() {
@@ -458,6 +547,10 @@ class MainActivity : Activity() {
         }
         if (!Access.isSubscribed(this)) {
             toast(Lang.t("toast_sub", Config.CHANNEL_NAME))
+            return
+        }
+        if (!Models.coreReady(modelDir)) {
+            toast(Lang.t("toast_models"))
             return
         }
         if (token.text.toString().isBlank()) {

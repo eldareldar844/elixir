@@ -147,8 +147,8 @@ class CaptureService : Service() {
             main.postDelayed({ push(JSONObject().put("status", "hint")
                 .put("msg", Lang.t("hint_first"))) }, 1500)
         }
-        // словари кириллицы/арабского (один раз), затем модели распознавания загружаем заранее, чтобы первый поиск не ждал их запуска
-        Thread { try { ocr.ensureTessData() } catch (_: Throwable) {}; try { ocr.warm() } catch (_: Throwable) {} }.start()
+        // модели скачиваются кнопкой в главном меню (Models.kt); здесь только загружаем их заранее, чтобы первый поиск не ждал запуска
+        Thread { try { ocr.warm() } catch (_: Throwable) {} }.start()
         Thread { try { IconCache.prefetchIfDue(this, { api?.cardIconUrls() ?: emptyList() }, { destroyed }) } catch (_: Throwable) {} }
             .apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start() // иконки всех карт, раз в неделю и только не на мобильном трафике
         } catch (e: Throwable) {
