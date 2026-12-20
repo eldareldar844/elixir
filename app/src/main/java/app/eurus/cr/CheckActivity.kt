@@ -37,7 +37,9 @@ class CheckActivity : Activity() {
             web?.evaluateJavascript(JS) { raw ->
                 if (finished) return@evaluateJavascript
                 val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (_: Exception) { null }
-                if (o != null && o.optBoolean("ok") && !o.optBoolean("cf")) passed()
+                if (o != null && o.optBoolean("rl")) {
+                    status.text = Lang.t("cf_rl"); status.setTextColor(Color.parseColor("#FFB84D"))
+                } else if (o != null && o.optBoolean("ok") && !o.optBoolean("cf")) passed()
             }
             h.postDelayed(this, 800)
         }
@@ -119,6 +121,6 @@ class CheckActivity : Activity() {
     companion object {
         private const val URL = "https://royaleapi.com/player/search/results?q=eurus"
         // Тот же разбор страницы, что PAGE_JS в CaptureService: cf = проверка Cloudflare, ok = обычная страница поиска
-        private const val JS = """(function(){var t=document.body?document.body.innerText:'';var n=document.querySelectorAll('a[href^="/player/"]').length;var cf=(n===0&&t.length<700&&/cloudflare|security|moment|момент|проверк|verify|human|robot/i.test(t+' '+document.title));var ok=n>0||/possible matches|no players|no results/i.test(t)||(!cf&&/Player Search/i.test(t));return JSON.stringify({ok:ok,cf:cf});})()"""
+        private const val JS = """(function(){var t=document.body?document.body.innerText:'';var n=document.querySelectorAll('a[href^="/player/"]').length;var cf=(n===0&&t.length<700&&/cloudflare|security|moment|момент|проверк|verify|human|robot/i.test(t+' '+document.title));var ok=n>0||/possible matches|no players|no results/i.test(t)||(!cf&&/Player Search/i.test(t));var rl=/error 1015|you are being rate limited|banned you temporarily/i.test(t);return JSON.stringify({ok:ok,cf:cf,rl:rl});})()"""
     }
 }

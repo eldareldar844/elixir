@@ -54,6 +54,8 @@ private const val CF_WAIT_MS = 20_000L
 private const val SEARCH_CF_WAIT_MS = 6_000L
 // Пропуск Cloudflare подтверждаем заново, если прошло больше 20 минут (пока оверлей открыт)
 private const val WARM_REFRESH_MS = 20 * 60_000L
+private const val RL_PAUSE_MS = 15 * 60_000L   // после ошибки 1015 на сайт не ходим столько
+private const val SITE_GAP_MS = 10_000L         // не чаще одного поиска по сайту за это время
 // Потолок поиска от нажатия кнопки: игрока ищем до 8,5 с (не меньше 4 с на сам поиск), колоду добираем ещё 2 с
 private const val SEARCH_BUDGET_MS = 8_500L
 // Если колоду за потолок найти не удалось (сайт недоступен, не хватило времени, сбой сети), поиск идёт сам не дольше 4 минут
@@ -82,6 +84,10 @@ class CaptureService : Service() {
     private var emptyTicks = 0
     private var doneKey: String? = null
     @Volatile private var cfSkipUntil = 0L
+    @Volatile private var rlUntil = 0L      // сайт заблокировал IP по частоте запросов (Cloudflare 1015): до этого времени запросов к нему нет
+    @Volatile private var lastSiteMs = 0L
+    private fun rlMinutes(): Int = (((rlUntil - System.currentTimeMillis()) + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+    private fun rateLimitedNow() { rlUntil = System.currentTimeMillis() + RL_PAUSE_MS; cfSkipUntil = rlUntil; cfHit = true }
     @Volatile private var searchDeadline = Long.MAX_VALUE // до какого момента ищем игрока в текущем поиске
     @Volatile private var retryGen = 0          // увеличивается при каждом новом поиске: старые фоновые повторы останавливаются
     @Volatile private var retryActive = false
@@ -467,7 +473,7 @@ class CaptureService : Service() {
 
     // Прогрев: в фоне открываем поиск royaleapi.com и ждём, пока Cloudflare выдаст пропуск. К первому поиску проверка уже пройдена.
     private fun warmUp() {
-        if (destroyed || warming || busy.get()) return
+        if (destroyed || warming || busy.get() || System.currentTimeMillis() < rlUntil) return
         warming = true
         Thread {
             try {
@@ -483,6 +489,7 @@ class CaptureService : Service() {
                     main.post { searchWeb?.evaluateJavascript(PAGE_JS) { box.offer(it ?: "") } }
                     val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
                     val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (e: Exception) { continue }
+                    if (o.optBoolean("rl")) { rateLimitedNow(); break }
                     if (!o.optBoolean("cf") && o.optBoolean("ok")) {
                         cfSkipUntil = 0L
                         try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
@@ -509,7 +516,7 @@ class CaptureService : Service() {
         override fun run() {
             if (destroyed) return
             Thread { try { api?.warm() } catch (_: Throwable) {} }.apply { isDaemon = true }.start()
-            if (!busy.get() && !warming && (!hasClearance() || System.currentTimeMillis() - warmTs > WARM_REFRESH_MS)) warmUp()
+            if (!busy.get() && !warming && System.currentTimeMillis() >= rlUntil && (!hasClearance() || System.currentTimeMillis() - warmTs > WARM_REFRESH_MS)) warmUp()
             main.postDelayed(this, 4 * 60_000L)
         }
     }
@@ -526,7 +533,8 @@ class CaptureService : Service() {
     private val PAGE_JS = "(function(){var t=document.body?document.body.innerText:'';var n=document.querySelectorAll('a[href^=\\\"/player/\\\"]').length;" +
         "var cf=(n===0&&t.length<700&&/cloudflare|security|moment|момент|проверк|verify|human|robot/i.test(t+' '+document.title));" +
         "var ok=n>0||/possible matches|no players|no results/i.test(t)||(!cf&&/Player Search/i.test(t));" +
-        "return JSON.stringify({href:location.href,ok:ok,cf:cf,txt:t});})()"
+        "var rl=/error 1015|you are being rate limited|banned you temporarily/i.test(t);" +
+        "return JSON.stringify({href:location.href,ok:ok,cf:cf,rl:rl,txt:t});})()"
 
     // Скрытое окно открывает поиск royaleapi.com и отдаёт текст страницы с результатами. Если сайт показал проверку Cloudflare,
     // ждём до CF_WAIT_MS (она проходит сама за 5-10 секунд), но как только появились результаты, отдаём их сразу.
@@ -542,6 +550,8 @@ class CaptureService : Service() {
             cfWait = true; cfHit = true; cfSkipUntil = System.currentTimeMillis() + 8_000
             return null
         }
+        if (System.currentTimeMillis() - lastSiteMs < SITE_GAP_MS) return null   // слишком часто: Cloudflare блокирует такие запросы
+        lastSiteMs = System.currentTimeMillis()
         searchLoaded = null
         loadGen++
         val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
@@ -556,6 +566,7 @@ class CaptureService : Service() {
             val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
             val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (e: Exception) { continue }
             val q = try { android.net.Uri.parse(o.optString("href")).getQueryParameter("q") } catch (e: Exception) { null }
+            if (o.optBoolean("rl")) { rateLimitedNow(); return null }   // ошибка 1015: ждать нечего
             if (o.optBoolean("cf")) { sawCf = true; continue }   // проверка идёт: ждём, она проходит сама
             if (o.optBoolean("ok") && q == nick) {
                 if (sawCf) { cfSkipUntil = 0L; try { CookieManager.getInstance().flush() } catch (_: Throwable) {} }
@@ -929,7 +940,8 @@ class CaptureService : Service() {
                     } finally { busy.set(false) }
                 }
                 if (gen == retryGen && !destroyed) {
-                    if (cfHit) push(JSONObject().put("status", "hint").put("cf", true).put("msg", Lang.t("cf_need", c.nicks[0])).put("retry", false))
+                    if (cfHit && System.currentTimeMillis() < rlUntil) push(JSONObject().put("status", "hint").put("msg", Lang.t("rl_msg", rlMinutes())).put("retry", false))
+                    else if (cfHit) push(JSONObject().put("status", "hint").put("cf", true).put("msg", Lang.t("cf_need", c.nicks[0])).put("retry", false))
                     else push(JSONObject().put("status", "notfound").put("nick", c.nicks[0]).put("clan", c.clans.firstOrNull() ?: "")
                         .put("noClan", c.noClan).put("retry", false))
                     sleepSearch()
@@ -1097,7 +1109,8 @@ class CaptureService : Service() {
                 }
                 // сайт просил проверку: это не «игрока нет», а «сайт временно недоступен»
                 cfHit -> {
-                    push(JSONObject().put("status", "hint").put("cf", true).put("msg", Lang.t("cf_need", nicks[0])).put("retry", true))
+                    if (System.currentTimeMillis() < rlUntil) push(JSONObject().put("status", "hint").put("msg", Lang.t("rl_msg", rlMinutes())).put("retry", false))
+                    else push(JSONObject().put("status", "hint").put("cf", true).put("msg", Lang.t("cf_need", nicks[0])).put("retry", true))
                     lastCtx?.let { startRetry(it) }
                 }
                 else -> {

@@ -91,6 +91,10 @@ object Lang {
         "mg_telugu" to ("Телугу" to "Telugu"),
         "mg_zh" to ("Китайский и японский" to "Chinese and Japanese"),
         "mg_tess" to ("Словари Tesseract" to "Tesseract dictionaries"),
+        "rl_msg" to ("RoyaleApi временно заблокировал поиск по частоте запросов. Подожди около %d мин, поиск через клан работает" to
+            "RoyaleApi temporarily blocked searching for too many requests. Wait about %d min, clan search still works"),
+        "cf_rl" to ("Сайт временно заблокировал IP по частоте запросов (ошибка 1015). Подожди 10–15 минут, окно можно закрыть." to
+            "The site temporarily blocked your IP for too many requests (error 1015). Wait 10–15 minutes, you can close this window."),
         "btn_start" to ("Запустить" to "Start"),
         "btn_stop" to ("Остановить" to "Stop"),
         "btn_help" to ("Как работает?" to "How it works"),

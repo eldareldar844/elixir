@@ -590,7 +590,9 @@ class ApiClient(private val token: String) {
         })
 
         // Путь 2: сайт. Если клан прочитан, ждём его до 3 с: нашёл игрока, и сайт не нужен
-        val siteF: Future<*>? = if (qs.isEmpty()) null else orch.submit(Runnable {
+        // Сайт royaleapi.com блокирует частые запросы (Cloudflare 1015), поэтому ходим на него только когда клана нет:
+        // если клан известен, игрока ищет API по составу клана
+        val siteF: Future<*>? = if (qs.isEmpty() || haveClan) null else orch.submit(Runnable {
             try {
                 if (haveClan) clanDone.await(3, TimeUnit.SECONDS)
                 if (winner.get() != null) return@Runnable
