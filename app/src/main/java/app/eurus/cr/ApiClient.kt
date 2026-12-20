@@ -53,6 +53,14 @@ class ApiClient(private val token: String) {
     @Volatile private var cancelled = false
     @Volatile private var shownNum: Int? = null   // число под кланом на экране в текущем поиске
     fun cancel() { cancelled = true }
+    /** Режим игры, выбранный на главном экране: "trophies" (Кубки), "league" (Лига), "tournament" (Турнир). */
+    @Volatile var mode: String = "trophies"
+    /** Типы боёв в журнале API, которые относятся к выбранному режиму. */
+    private fun modeTypes(): Set<String> = when (mode) {
+        "league" -> setOf("pathoflegend")
+        "tournament" -> setOf("tournament")
+        else -> setOf("pvp")
+    }
     private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
@@ -220,18 +228,21 @@ class ApiClient(private val token: String) {
         // Число на экране: среди участников уверенно найденных кланов отбираем тех, у кого кубки дают именно это число.
         // Число важнее имени: игрок с другим числом точно не соперник. Если игрока с таким числом нет (лига, где число это медали),
         // решает имя, а проверка по профилю идёт после.
-        val shown = shownNum
+        val shown = if (mode == "trophies") shownNum else null   // в Лиге и Турнире число на экране не равно кубкам профиля
         if (shown != null) {
             val fit = rosterAll.filter { trophyFits(shown, it.trophies) }.distinctBy { it.tag }
             dbgNotes.add("число $shown -> ${fit.size} подошло")
             if (fit.isNotEmpty()) {
                 val sf = fit.map { m -> var top = 0.0; for (n in nicks) top = maxOf(top, TextUtil.nickSim(m.name, n)); m to top }.sortedByDescending { it.second }
                 val best0 = sf[0]
-                val unique = sf.size == 1 || (best0.second >= 0.35 && best0.second - sf[1].second >= 0.1)
+                // Малое число (до 1000) может быть турнирными кубками или медалями, а не кубками профиля: тогда игроку нужно хоть какое-то
+                // сходство имени (от 0,3), иначе число совпало бы случайно. От 1000 число уверенно выбирает игрока.
+                val trust = shown >= 1000
+                val unique = if (sf.size == 1) (trust || best0.second >= 0.3) else (best0.second >= 0.35 && best0.second - sf[1].second >= 0.1)
                 if (unique) return ClanHit(best0.first.tag, emptyList(), clans.size, members,
                     sf.drop(1).filter { it.second >= maxOf(0.85, best0.second - 0.06) }.map { it.first.tag })
-                // несколько игроков с таким числом, а имя не помогает: показываем их списком
-                return ClanHit(null, sf.take(12).map { Choice(it.first.name, it.first.clanName, it.first.tag, it.second, true) }, clans.size, members)
+                // несколько игроков с таким числом, а имя не помогает: показываем их списком (только для больших чисел)
+                if (sf.size > 1 && trust) return ClanHit(null, sf.take(12).map { Choice(it.first.name, it.first.clanName, it.first.tag, it.second, true) }, clans.size, members)
             }
         }
         if (bestTag != null) return ClanHit(bestTag, emptyList(), clans.size, members,
@@ -308,6 +319,7 @@ class ApiClient(private val token: String) {
         var me = JSONObject()
         var src = JSONArray()
         var picked = false
+        var modeMiss = false   // в журнале нет боёв выбранного режима: показана колода из другого режима
         if (log.length() == 0) {
             // История боёв пуста (новый аккаунт или бои не попали в журнал): показываем текущую колоду из профиля игрока
             val prof = try { pf.get(3, TimeUnit.SECONDS)?.let { JSONObject(it) } } catch (_: Exception) { null } ?: return null
@@ -322,12 +334,18 @@ class ApiClient(private val token: String) {
             b = log.getJSONObject(0)
             me = b.getJSONArray("team").getJSONObject(0)
             src = me.getJSONArray("cards")
-            for (j in 0 until log.length()) {
-                val bj = log.getJSONObject(j)
-                val mj = bj.optJSONArray("team")?.optJSONObject(0) ?: continue
-                val cj = mj.optJSONArray("cards") ?: continue
-                val modeJ = (bj.optJSONObject("gameMode")?.optString("name", "") ?: "") + " " + bj.optString("type", "")
-                if (cj.length() == 8 && !modeJ.contains("duel", ignoreCase = true)) { b = bj; me = mj; src = cj; picked = true; break }
+            // Проход 0: только бои выбранного режима (Кубки / Лига / Турнир). Проход 1: любой режим, если нужного в журнале нет.
+            val want = modeTypes()
+            for (pass in 0..1) {
+                if (picked) break
+                for (j in 0 until log.length()) {
+                    val bj = log.getJSONObject(j)
+                    val mj = bj.optJSONArray("team")?.optJSONObject(0) ?: continue
+                    val cj = mj.optJSONArray("cards") ?: continue
+                    val modeJ = (bj.optJSONObject("gameMode")?.optString("name", "") ?: "") + " " + bj.optString("type", "")
+                    if (pass == 0 && bj.optString("type", "").lowercase() !in want) continue
+                    if (cj.length() == 8 && !modeJ.contains("duel", ignoreCase = true)) { b = bj; me = mj; src = cj; picked = true; modeMiss = pass == 1; break }
+                }
             }
         }
         val srcLen = if (picked) src.length() else minOf(src.length(), 8)
@@ -397,7 +415,7 @@ class ApiClient(private val token: String) {
             .put("stats", stats ?: JSONObject.NULL)
             .put("mode", b.optJSONObject("gameMode")?.optString("name") ?: "")
             .put("avg", if (n > 0) Math.round(sum * 10.0 / n) / 10.0 else JSONObject.NULL)
-            .put("cards", cards).put("towers", towers).put("fromProfile", fromProfile)
+            .put("cards", cards).put("towers", towers).put("fromProfile", fromProfile).put("modeMiss", modeMiss)
     }
 
     /** Колода по известному тегу (когда пользователь выбрал игрока из списка). */
@@ -504,8 +522,10 @@ class ApiClient(private val token: String) {
     // В лиге число это медали (до 4000), они берутся из профиля.
     private fun numberFits(n: Int, stats: JSONObject?): Boolean? {
         if (stats == null) return null
+        if (mode == "tournament") return null   // турнирные кубки в профиле не хранятся: сверить нечем
         val t = stats.optInt("trophies", -1); val med = stats.optInt("medals", -1); val league = stats.optInt("league", 0)
         if (t < 0 && med < 0) return null
+        if (mode == "trophies") return if (t < 0) null else trophyFits(n, t)
         if (trophyFits(n, t)) return true
         if (n <= 4000) {
             if (med >= 0 && med == n) return true
@@ -675,7 +695,12 @@ class ApiClient(private val token: String) {
         var verified = false
         if (shown != null && deck != null) {
             val ok = numberFits(shown, deck.optJSONObject("stats"))
-            if (ok == false) {
+            // В турнирах и некоторых режимах на экране число, не связанное с кубками профиля (например, турнирные кубки): игрока с
+            // почти точно совпавшим именем (от 0,9) число не отклоняет.
+            val readNicks = if (used.isNotEmpty()) used else nicks
+            val pname = deck.optString("player")
+            val nameSim = readNicks.maxOfOrNull { TextUtil.nickSim(pname, it) } ?: 0.0
+            if (ok == false && nameSim < 0.9) {
                 val bad = tag
                 var d2: JSONObject? = null; var t2: String? = null
                 for (a in alts) {

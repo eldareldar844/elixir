@@ -116,6 +116,8 @@ object TextUtil {
         for (cp in cps(s)) { if (cp == 0x640) continue; sb.appendCodePoint(AR_FOLD[cp] ?: cp) }
         return sb.toString()
     }
+    /** Число букв арабского письма (для запуска арабской модели достаточно двух). */
+    fun arabicLetters(s: String): Int = scriptCount(s, Character.UnicodeScript.ARABIC)
     fun hasArabic(s: String): Boolean {
         val n = letterCount(s)
         return n >= 2 && scriptCount(s, Character.UnicodeScript.ARABIC) * 100 >= n * 60

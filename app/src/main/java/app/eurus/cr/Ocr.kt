@@ -263,6 +263,8 @@ class Ocr(private val dir: File) {
 
     fun read(strip: Bitmap, retry: Boolean = false, nickLine: Boolean = true, full: Boolean = false): Result {
         if (!nickLine && isBlankStrip(strip)) return Result(emptyList(), emptyList(), sure = false, fast = false, dbg = OCR_BLANK)
+        val tStart = System.currentTimeMillis()
+        fun el() = System.currentTimeMillis() - tStart   // для замеров времени этапов в debug.txt
         val big = Bitmap.createScaledBitmap(strip, strip.width * 2, strip.height * 2, true)
         val img = InputImage.fromBitmap(big, 0)
         fun await(t: Task<Text>): String =
@@ -273,6 +275,7 @@ class Ocr(private val dir: File) {
         val maskTask = latin.process(InputImage.fromBitmap(maskBmp, 0))
         val lat = await(latTask)
         val maskFirst = await(maskTask)
+        val tMl = el()
         var maskT = maskFirst
         maskBmp.recycle()
         // Белый ник: цветная маска его не видит. Второй взгляд по маске белых букв (как у строки клана):
@@ -314,7 +317,7 @@ class Ocr(private val dir: File) {
             for (x in listOf(lat, maskT)) if (x.isNotBlank() && TextUtil.isCleanLatin(x) && TextUtil.plausible(x)) fastC.add(x)
             if (teCyr && te != null) fastC.add(te.first)
             return Result(finish(fastC, nickLine, 5), listOf(lat, maskT).filter { it.isNotBlank() } + listOfNotNull(te?.first),
-                sure = true, fast = true, dbg = dbgHead)
+                sure = true, fast = true, dbg = dbgHead + " ⏱${el()}ms")
         }
 
         // латиница не уверенная: подключаем остальные распознаватели (параллельно)
@@ -376,7 +379,7 @@ class Ocr(private val dir: File) {
         val extrasOn = !retry && !cjkText
         // Индийские письмена ML Kit читает как деванагари и часто выдаёт за него мусор, поэтому проход включается и тогда, когда «деванагари» что-то прочитал
         val indicNeeded = extrasOn && (!anyClean || TextUtil.hasDeva(dvT))
-        val arHint = tr != null && TextUtil.hasArabic(tr.first)
+        val arHint = tr != null && TextUtil.arabicLetters(tr.first) >= 2
         val arabicNeeded = extrasOn && (arHint || !anyClean)
         val koreanNeeded = !retry && (koClean || (!anyClean && !cjkText))
         // Ни один распознаватель ничего не прочитал (короткие ники из каны ML Kit часто пропускает): китайская модель Paddle читает и японский
@@ -394,8 +397,10 @@ class Ocr(private val dir: File) {
         if (arabicNeeded && paddleAr.ready()) jobs.add(job(2, paddleAr))
         if (koreanNeeded && paddleKo.ready()) jobs.add(job(3, paddleKo))
         if (chineseNeeded && paddleZh.ready()) jobs.add(job(4, paddleZh))
+        val tX0 = el()
         val xr: List<XR> = if (jobs.isEmpty()) emptyList()
             else try { extraPool.invokeAll(jobs, 3, TimeUnit.SECONDS).mapNotNull { f -> try { f.get() } catch (_: Throwable) { null } } } catch (_: Throwable) { emptyList() }
+        val tX1 = el()
 
         if (indicNeeded) {
             var bx = xr.filter { it.kind == 1 && it.conf >= 50 && (TextUtil.hasThaiHebGreek(it.text) ||
@@ -408,7 +413,7 @@ class Ocr(private val dir: File) {
             if (bx != null) { xt = bx.first; ordered.add(0, bx.first); extraSure = bx.second >= 70 }
         }
         // Арабский: Tesseract читает его слабо на стилизованном шрифте, модель Paddle даёт второе чтение; в поиск идут оба
-        xr.firstOrNull { it.kind == 2 && it.conf >= 50 && TextUtil.hasArabic(it.text) }?.let { pa ->
+        xr.firstOrNull { it.kind == 2 && it.conf >= 40 && TextUtil.arabicLetters(it.text) >= 2 }?.let { pa ->
             if (pa.conf >= (tr?.second ?: 0)) ordered.add(0, pa.text) else ordered.add(pa.text)
             if (pa.conf >= 75) extraSure = true
             xt2 = pa.text
@@ -432,7 +437,10 @@ class Ocr(private val dir: File) {
         val cands = finish(unique.filter { TextUtil.plausible(it) } + unique.filter { !TextUtil.plausible(it) }, nickLine, 6)
         val raw = listOf(lat, maskT, zhT, jaT, koT, dvT, tr?.first.orEmpty(), xt, xt2, xt3, xt4).filter { it.isNotBlank() }
         val dbg = dbgHead + " zh=[$zhT] ja=[$jaT] ko=[$koT] dv=[$dvT]" + (if (tr != null && te == null) " tess=[${tr.first}]/${tr.second}" else "") +
-            (if (xt.isNotEmpty()) " thhebel=[$xt]" else "") + (if (xt2.isNotEmpty()) " arab=[$xt2]" else "") + (if (xt3.isNotEmpty()) " kor=[$xt3]" else "") + (if (xt4.isNotEmpty()) " zhp=[$xt4]" else "")
+            (if (xt.isNotEmpty()) " thhebel=[$xt]" else "") + (if (xt2.isNotEmpty()) " arab=[$xt2]" else "") + (if (xt3.isNotEmpty()) " kor=[$xt3]" else "") + (if (xt4.isNotEmpty()) " zhp=[$xt4]" else "") +
+            // всё, что вернули дополнительные модели (вид:уверенность:текст), и время этапов: ML Kit, до моделей, модели, всего
+            (if (xr.isNotEmpty()) " x=[" + xr.joinToString(",") { "${it.kind}:${it.conf}:${it.text}" } + "]" else "") +
+            " ⏱ml$tMl pre$tX0 x${tX1 - tX0} all${el()}ms"
         return Result(cands, raw, tessSure || latSure || extraSure, dbg = dbg)
     }
 

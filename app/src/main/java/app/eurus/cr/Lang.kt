@@ -47,6 +47,26 @@ object Lang {
             "Set up once for your screen: in a match tap the frame icon in the eurus deck window and select the opponent's nick and clan."),
         "area_ok" to ("Настроена" to "Configured"),
         "area_no" to ("Пока не настроена" to "Not configured yet"),
+        "mode_title" to ("Режим игры" to "Game mode"),
+        "mode_trophies" to ("Кубки" to "Trophies"),
+        "mode_league" to ("Лига" to "League"),
+        "mode_tournament" to ("Турнир" to "Tournament"),
+        "mode_note" to ("Выбери режим, в котором сейчас играешь: от него зависит, как проверяется число под кланом и какая колода показывается. Можно менять в любой момент, даже когда приложение запущено." to
+            "Pick the mode you are playing right now: it decides how the number under the clan is checked and which deck is shown. You can change it any time, even while the app is running."),
+        "cf_title" to ("Проверка RoyaleApi" to "RoyaleApi check"),
+        "cf_btn" to ("Пройти проверку" to "Pass the check"),
+        "cf_close" to ("Закрыть" to "Close"),
+        "cf_ok" to ("Проверка пройдена" to "Check passed"),
+        "cf_no" to ("Не пройдена или устарела" to "Not passed or expired"),
+        "cf_wait" to ("Если появится галочка «Подтвердите, что вы человек», нажми на неё. Окно закроется само." to
+            "If a “Verify you are human” box appears, tap it. The window closes by itself."),
+        "cf_note" to ("Сайт royaleapi.com иногда просит подтвердить, что ты не бот. Пройди проверку здесь: после этого поиск работает без задержек. Если сайт запросит её снова, в оверлее появится кнопка." to
+            "royaleapi.com sometimes asks you to confirm you are not a bot. Pass the check here and search works without delays. If the site asks again, a button appears in the overlay."),
+        "cf_need" to ("Пройдите проверку RoyaleApi повторно. Прочитано: %s" to "Please pass the RoyaleApi check again. Read: %s"),
+        "cf_ok_retry" to ("Проверка пройдена, ищу дальше…" to "Check passed, searching…"),
+        "cf_ok_press" to ("Проверка пройдена. Нажми ПОИСК" to "Check passed. Tap SEARCH"),
+        "cf_open_fail" to ("Не удалось открыть проверку. Открой eurus deck и нажми «Пройти проверку»" to
+            "Could not open the check. Open eurus deck and tap “Pass the check”"),
         "btn_start" to ("Запустить" to "Start"),
         "btn_stop" to ("Остановить" to "Stop"),
         "btn_help" to ("Как работает?" to "How it works"),

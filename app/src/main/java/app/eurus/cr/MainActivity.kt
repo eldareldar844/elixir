@@ -24,6 +24,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.webkit.CookieManager
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -47,6 +48,7 @@ class MainActivity : Activity() {
     private lateinit var subCard: LinearLayout
     private lateinit var subStatus: TextView
     private lateinit var areaStatus: TextView
+    private lateinit var cfStatus: TextView
 
     // ---------- заготовки интерфейса ----------
     private fun shape(fill: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 0): GradientDrawable =
@@ -165,6 +167,30 @@ class MainActivity : Activity() {
         head.addView(titles)
         col.addView(head)
 
+        // режим игры: Кубки / Лига / Турнир
+        val modeCard = card()
+        modeCard.addView(heading(Lang.t("mode_title")))
+        val curMode = prefs.getString("mode", "trophies") ?: "trophies"
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        }
+        for ((key, label) in listOf("trophies" to "mode_trophies", "league" to "mode_league", "tournament" to "mode_tournament")) {
+            val on = curMode == key
+            modeRow.addView(TextView(this).apply {
+                text = Lang.t(label); gravity = Gravity.CENTER; textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
+                setTextColor(if (on) Color.parseColor("#031022") else cyan)
+                background = if (on) shape(cyan, 12) else shape(Color.TRANSPARENT, 12, cyan, 1)
+                layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(6) }
+                isClickable = true
+                setOnClickListener { if (!on) { prefs.edit().putString("mode", key).apply(); recreate() } }
+                pressFeedback(this)
+            })
+        }
+        modeCard.addView(modeRow)
+        modeCard.addView(note(Lang.t("mode_note")))
+        col.addView(modeCard)
+
         // обновление
         updCard = card().apply {
             background = shape(Color.parseColor("#33FF9F1C"), 16, Color.parseColor("#99FF9F1C"), 1)
@@ -226,6 +252,15 @@ class MainActivity : Activity() {
             setOnClickListener { copy("ip", Config.PROXY_IP) }
         })
         col.addView(tokCard)
+
+        // проверка RoyaleApi (Cloudflare)
+        val cfCard = card()
+        cfCard.addView(heading(Lang.t("cf_title")))
+        cfStatus = TextView(this).apply { textSize = 13.5f; setPadding(0, dp(5), 0, 0) }
+        cfCard.addView(cfStatus)
+        cfCard.addView(note(Lang.t("cf_note")))
+        cfCard.addView(button(Lang.t("cf_btn"), true) { startActivity(Intent(this, CheckActivity::class.java)) })
+        col.addView(cfCard)
 
         // область ника
         val areaCard = card()
@@ -405,6 +440,9 @@ class MainActivity : Activity() {
             if (Access.updateRequired(this)) s += "\n" + Lang.t("upd_unsupported")
             updText.text = s
         }
+        val cfOk = try { CookieManager.getInstance().getCookie("https://royaleapi.com")?.contains("cf_clearance") == true } catch (_: Throwable) { false }
+        cfStatus.text = Lang.t(if (cfOk) "cf_ok" else "cf_no")
+        cfStatus.setTextColor(Color.parseColor(if (cfOk) "#4ADE80" else "#FFB84D"))
         val ready = prefs.getBoolean("calibrated", false)
         areaStatus.text = if (ready) Lang.t("area_ok") else Lang.t("area_no")
         areaStatus.setTextColor(Color.parseColor(if (ready) "#4ADE80" else "#FFB84D"))

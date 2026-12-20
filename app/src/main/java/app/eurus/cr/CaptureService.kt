@@ -67,6 +67,7 @@ class CaptureService : Service() {
     private val ocr by lazy { Ocr(java.io.File(filesDir, "tess")) }
     private var root: View? = null
     private var web: WebView? = null
+    private var ovRoot: View? = null   // корневое окно оверлея (прячется, пока открыта проверка RoyaleApi)
     private var searchWeb: WebView? = null
     private var calib: View? = null
     @Volatile private var searchLoaded: String? = null
@@ -85,6 +86,7 @@ class CaptureService : Service() {
     @Volatile private var retryGen = 0          // увеличивается при каждом новом поиске: старые фоновые повторы останавливаются
     @Volatile private var retryActive = false
     private class RetryCtx(val nicks: List<String>, val clans: List<String>, val noClan: Boolean, val clanTag: String?, val shown: Int? = null)
+    @Volatile private var lastTm = ""            // время этапов последнего поиска (для debug.txt)
     @Volatile private var lastNum: Int? = null   // число под кланом, прочитанное в последнем поиске (для debug.txt)
     @Volatile private var lastCtx: RetryCtx? = null
     @Volatile private var noClanSearch = false // у игрока нет клана: сайт единственный путь, ждём его до конца потолка
@@ -101,6 +103,13 @@ class CaptureService : Service() {
             "lang" -> main.post { web?.evaluateJavascript("setLang('" + Lang.cur() + "')", null) }
             "o_alpha", "o_scale", "o_theme", "o_color" -> main.post { applyStyle() }
             "o_collapsed" -> main.post { applyCollapsed(sp.getBoolean("o_collapsed", false)) }
+            "cf_open" -> main.post { ovRoot?.visibility = if (sp.getBoolean("cf_open", false)) View.GONE else View.VISIBLE }
+            // проверка RoyaleApi пройдена в CheckActivity: пауза поиска по сайту снимается, повторы подхватят пропуск сами
+            "cf_ok_ts" -> {
+                cfSkipUntil = 0L
+                markWarm()
+                if (!busy.get()) push(JSONObject().put("status", "hint").put("msg", Lang.t(if (retryActive) "cf_ok_retry" else "cf_ok_press")).put("retry", retryActive))
+            }
             "save_power" -> exec.execute { if (powerSave()) { if (!busy.get()) captureOff() } else captureOn() }
             "ox", "oy" -> main.post {
                 val lp = ovLp
@@ -122,6 +131,7 @@ class CaptureService : Service() {
         startFg()
         if (!Access.isAllowed(this)) { stopSelf(); return START_NOT_STICKY }
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
+        prefs.edit().putBoolean("cf_open", false).apply()   // если окно проверки закрылось аварийно, оверлей не должен остаться скрытым
         prefs.registerOnSharedPreferenceChangeListener(langListener)
         api = ApiClient(prefs.getString("token", "") ?: "")
         warmTs = prefs.getLong("warm_ts", 0L)
@@ -167,6 +177,8 @@ class CaptureService : Service() {
     private var ovToEdge = false       // при разворачивании поставить окно у того же края
 
     private fun ovPrefs() = getSharedPreferences("eurus", MODE_PRIVATE)
+    /** Режим игры с главного экрана; читается при каждом поиске, поэтому смена режима действует сразу. */
+    private fun curMode(): String = ovPrefs().getString("mode", "trophies")?.takeIf { it in setOf("trophies", "league", "tournament") } ?: "trophies"
     private fun ovScale() = ovPrefs().getInt("o_scale", 100).coerceIn(70, 140) / 100f
     private fun ovAlpha() = ovPrefs().getInt("o_alpha", 100).coerceIn(40, 100) / 100f
     private fun ovAccent(): Int = try { Color.parseColor(ovPrefs().getString("o_color", "#00F0FF")) } catch (_: Exception) { 0xFF00F0FF.toInt() }
@@ -228,7 +240,7 @@ class CaptureService : Service() {
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
-            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun style(): String = styleJson() }, "Android")
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun style(): String = styleJson(); @android.webkit.JavascriptInterface fun check() { main.post { openCheck() } } }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             webViewClient = object : WebViewClient() {
                 // иконки карт отдаём из файлов на телефоне (при первом показе скачиваются и сохраняются)
@@ -343,6 +355,7 @@ class CaptureService : Service() {
         }
         root = col
         wm.addView(col, lp)
+        ovRoot = col
         // Окно поиска: размером с обычный экран (с 1 пикселем проверка Cloudflare часто не проходит), почти прозрачное и не ловит нажатия,
         // поэтому игре не мешает
         val swLp = WindowManager.LayoutParams(
@@ -620,11 +633,21 @@ class CaptureService : Service() {
     }
 
     // Пользователь выбрал игрока из списка вариантов
+    // Кнопка в оверлее: открыть видимое окно проверки RoyaleApi (разрешение «поверх других окон» уже выдано, поэтому запуск из службы допустим)
+    private fun openCheck() {
+        try {
+            startActivity(Intent(this, CheckActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Throwable) {
+            push(JSONObject().put("status", "hint").put("msg", Lang.t("cf_open_fail")))
+        }
+    }
+
     private fun pickDeck(tag: String) {
         if (!busy.compareAndSet(false, true)) return
         try {
             push(JSONObject().put("status", "searching").put("nick", "…"))
             val t1 = System.currentTimeMillis()
+            api!!.mode = curMode()
             val deck = api!!.deck(tag)
             val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
             if (deck != null) { Stats.report(this, 0, 1, -1, lastScript); buzz() }
@@ -880,6 +903,7 @@ class CaptureService : Service() {
                         searchDeadline = sd
                         noClanSearch = c.clans.isEmpty() && c.clanTag == null
                         val out = try {
+                            api!!.mode = curMode()
                             api!!.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null, c.shown) { q, ok -> siteSearch(q, ok) }
                         } catch (e: Exception) {
                             val m = e.message ?: ""
@@ -905,7 +929,8 @@ class CaptureService : Service() {
                     } finally { busy.set(false) }
                 }
                 if (gen == retryGen && !destroyed) {
-                    push(JSONObject().put("status", "notfound").put("nick", c.nicks[0]).put("clan", c.clans.firstOrNull() ?: "")
+                    if (cfHit) push(JSONObject().put("status", "hint").put("cf", true).put("msg", Lang.t("cf_need", c.nicks[0])).put("retry", false))
+                    else push(JSONObject().put("status", "notfound").put("nick", c.nicks[0]).put("clan", c.clans.firstOrNull() ?: "")
                         .put("noClan", c.noClan).put("retry", false))
                     sleepSearch()
                 }
@@ -945,10 +970,12 @@ class CaptureService : Service() {
             var fastClan = false
             var clanBlank = false   // полоска клана пустая: клана нет или он не на кадре
             var shownNum: Int? = null   // число под кланом (кубки или медали)
+            val tm = StringBuilder()    // время этапов для debug.txt
             val dbgOn = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
             val dbg = StringBuilder()
             // До трёх кадров: следующий берём, только если ник прочитан неуверенно
             for (attempt in 0 until 3) {
+                val tg0 = System.currentTimeMillis()
                 val fr = grabStrips(shownNum == null)
                 if (fr == null) {
                     if (!gotFrame) {
@@ -959,16 +986,25 @@ class CaptureService : Service() {
                     break
                 }
                 gotFrame = true
+                tm.append("f${attempt + 1}: grab ${System.currentTimeMillis() - tg0}")
                 if (attempt == 0) noBadge = fr.noBadge
                 val retry = attempt > 0
                 // Строку клана читаем всегда: по тексту надёжнее отличить «Не в клане» от настоящего клана, чем по значку
                 val needClan = attempt == 0 || (clanLists.all { it.isEmpty() } && !TextUtil.isNoClan(clanRaw))
                 val clanF = if (needClan) ioPool.submit(java.util.concurrent.Callable { ocr.read(fr.clan, retry, false) }) else null
+                val tn0 = System.currentTimeMillis()
                 val nickR = ocr.read(fr.nick, retry, true)
-                if (shownNum == null && fr.num != null) shownNum = try { ocr.readNumber(fr.num) } catch (_: Throwable) { null }
+                tm.append(", nick ${System.currentTimeMillis() - tn0}")
+                if (shownNum == null && fr.num != null) {
+                    val tu0 = System.currentTimeMillis()
+                    shownNum = try { ocr.readNumber(fr.num) } catch (_: Throwable) { null }
+                    tm.append(", num ${System.currentTimeMillis() - tu0}")
+                }
+                val tc0 = System.currentTimeMillis()
                 // ник уверенный: клан ждём недолго, иначе поиск стартует без него (тогда сайт пойдёт сразу)
                 var clanLate = false
                 val clanR = try { clanF?.get(if (nickR.sure) 2_500L else 6_000L, TimeUnit.MILLISECONDS) } catch (_: Exception) { clanLate = true; clanF?.cancel(true); null }
+                tm.append(", clanwait ${System.currentTimeMillis() - tc0}; ")
                 if (dbgOn) {
                     dbg.append("#${attempt + 1} nick: ${nickR.dbg}\n")
                     if (clanR != null) dbg.append("#${attempt + 1} clan: ${clanR.dbg}\n")
@@ -990,6 +1026,21 @@ class CaptureService : Service() {
             val clanTexts = mergeCands(clanLists).filterNot { TextUtil.isNoClan(listOf(it)) }
             val noClan = TextUtil.isNoClan(clanRaw) || (clanTexts.isEmpty() && noBadge)
             // «Не в клане» никогда не считаем ни ником, ни кланом
+            // Цифра могла потеряться на кадре («809» вместо «8092»): если число короче 4 цифр или не прочитано, читаем ещё раз по свежему кадру
+            // и берём более длинное
+            val n1 = shownNum
+            if (n1 == null || n1 < 1000) {
+                val tu1 = System.currentTimeMillis()
+                val fr2 = try { grabStrips(true) } catch (_: Throwable) { null }
+                if (fr2 != null) {
+                    try {
+                        val n2 = fr2.num?.let { ocr.readNumber(it) }
+                        if (n2 != null && (n1 == null || n2.toString().length > n1.toString().length)) shownNum = n2
+                    } catch (_: Throwable) {}
+                    fr2.num?.recycle(); fr2.nick.recycle(); fr2.clan.recycle()
+                }
+                tm.append("num2 ${System.currentTimeMillis() - tu1}; ")
+            }
             var nicks = mergeCands(nickLists).filterNot { TextUtil.isNoClan(listOf(it)) }
             // в строке клана тег вместо названия («Клан: #8ROJOVPL»): ищем клан прямо по тегу
             val clanTag = if (noClan) null else TextUtil.extractClanTag(clanRaw)
@@ -1016,7 +1067,11 @@ class CaptureService : Service() {
             // клан читался быстро (только латиница) или не прочитан совсем: заново всеми распознавателями, там могут быть иероглифы или кириллица
             val doClan = !noClan && clanTag == null && !clanBlank && (fastClan || clans.isEmpty())
             val moreF = if (fastNick || doClan) ioPool.submit(java.util.concurrent.Callable<ApiClient.Extra> { rereadAll(nicksNow, clansNow, fastNick, doClan) }) else null
+            val tl0 = System.currentTimeMillis()
+            api!!.mode = curMode()
             val out = api!!.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF, shownNum) { q, ok -> siteSearch(q, ok) }
+            tm.append("lookup ${System.currentTimeMillis() - tl0}")
+            lastTm = tm.toString()
             moreF?.cancel(false)
             if (out.nicksUsed.isNotEmpty()) nicks = out.nicksUsed
             val times = JSONObject().put("ocr", tOcr).put("find", System.currentTimeMillis() - t1)
@@ -1042,7 +1097,7 @@ class CaptureService : Service() {
                 }
                 // сайт просил проверку: это не «игрока нет», а «сайт временно недоступен»
                 cfHit -> {
-                    push(JSONObject().put("status", "hint").put("msg", Lang.t("site_busy", nicks[0])).put("retry", true))
+                    push(JSONObject().put("status", "hint").put("cf", true).put("msg", Lang.t("cf_need", nicks[0])).put("retry", true))
                     lastCtx?.let { startRetry(it) }
                 }
                 else -> {
@@ -1093,6 +1148,7 @@ class CaptureService : Service() {
             sb.append("result=").append(if (out.deck != null) "deck " + out.deck.optString("player") else "choices " + out.choices.joinToString { it.name + String.format(java.util.Locale.US, "(%.2f)", it.score) })
                 .append(" | ").append(out.diag).append(" | ocr ").append(tOcr).append(" ms, find ").append(tFind).append(" ms\n")
             out.deck?.optJSONObject("stats")?.optString("raw")?.let { sb.append("pol: ").append(it).append('\n') }
+            if (lastTm.isNotEmpty()) sb.append("tm: ").append(lastTm).append('\n')
             sb.append('\n')
             val old = if (f.exists()) f.readText() else ""
             f.writeText((old + sb).takeLast(6000))

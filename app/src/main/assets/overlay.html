@@ -40,7 +40,7 @@ body.light .k i{box-shadow:none}
 <script>
 const v=document.getElementById('v');
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const D={ru:{go:'ПОИСК',idle:'нажми ПОИСК, когда виден ник соперника',srch:'поиск: ',read:'Прочитано: ',him:'Это он?',nc:'без клана',nf:'не найден:',err:'ошибка: ',tr:'чтение ',tf:'поиск ',s:' с',lg:'Лига ',champ:'Абс. чемпион',wr:'WR ',rec:'Рекорд: ',again:'ищу дальше автоматически…',prof:'колода из профиля',rost:'Клан «%»: ник не прочитан. Кто это?'},en:{go:'SEARCH',idle:"tap SEARCH when the opponent's nick is visible",srch:'searching: ',read:'Read: ',him:'Is this him?',nc:'no clan',nf:'not found:',err:'error: ',tr:'read ',tf:'search ',s:' s',lg:'League ',champ:'Ult. Champion',wr:'WR ',rec:'Best: ',again:'still searching…',prof:'profile deck',rost:'Clan "%": nick unreadable. Who is it?'}};
+const D={ru:{go:'ПОИСК',idle:'нажми ПОИСК, когда виден ник соперника',srch:'поиск: ',read:'Прочитано: ',him:'Это он?',nc:'без клана',nf:'не найден:',err:'ошибка: ',tr:'чтение ',tf:'поиск ',s:' с',lg:'Лига ',champ:'Абс. чемпион',wr:'WR ',rec:'Рекорд: ',again:'ищу дальше автоматически…',prof:'колода из профиля',mm:'нет боёв в этом режиме',cfbtn:'Пройти проверку',rost:'Клан «%»: ник не прочитан. Кто это?'},en:{go:'SEARCH',idle:"tap SEARCH when the opponent's nick is visible",srch:'searching: ',read:'Read: ',him:'Is this him?',nc:'no clan',nf:'not found:',err:'error: ',tr:'read ',tf:'search ',s:' s',lg:'League ',champ:'Ult. Champion',wr:'WR ',rec:'Best: ',again:'still searching…',prof:'profile deck',mm:'no battles in this mode',cfbtn:'Pass the check',rost:'Clan "%": nick unreadable. Who is it?'}};
 let L=D.ru;
 function setLang(l){L=D[l]||D.ru;document.getElementById('go').textContent=L.go;const i=document.getElementById('idle');if(i)i.textContent=L.idle}
 function setStyle(o){
@@ -70,7 +70,7 @@ function pl(d){
 function tmr(s){return s.t?'<div class="tm">'+(s.t.ocr?L.tr+(s.t.ocr/1000).toFixed(1)+L.s+' · ':'')+L.tf+(s.t.find/1000).toFixed(1)+L.s+'</div>':''}
 function dgx(s){return s.diag?'<div class="dg">'+esc(s.diag)+'</div>':''}
 function render(s){
- if(s.status==='hint'){v.innerHTML='<div class="st" style="animation:none">'+esc(s.msg)+(s.retry?'<br><small>'+L.again+'</small>':'')+'</div>';return}
+ if(s.status==='hint'){v.innerHTML='<div class="st" style="animation:none">'+esc(s.msg)+(s.retry?'<br><small>'+L.again+'</small>':'')+'</div>'+(s.cf?'<button class="ch" onclick="Android.check()">'+esc(L.cfbtn)+'</button>':'');return}
  if(s.status==='searching'){v.innerHTML='<div class="st">'+L.srch+esc(s.nick)+'…</div>';return}
  if(s.status==='choose'&&s.roster){v.innerHTML='<div class="dg" style="margin:4px 0 0">'+esc(L.rost.replace('%',s.clan||''))+'</div><div class="rg">'+(s.choices||[]).map(c=>'<button class="rc" onclick="Android.pick(\''+esc(c.t)+'\')">'+esc(c.n||'—')+'</button>').join('')+'</div>'+dgx(s)+tmr(s);return}
  if(s.status==='choose'){v.innerHTML='<div class="dg" style="margin:4px 0 0">'+L.read+esc(s.nick)+'. '+L.him+'</div>'+(s.choices||[]).map(c=>'<button class="ch" onclick="Android.pick(\''+esc(c.t)+'\')">'+esc(c.n||'—')+'<small>'+esc(c.c||L.nc)+' · '+esc(c.t)+'</small></button>').join('')+dgx(s)+tmr(s);return}
@@ -78,7 +78,7 @@ function render(s){
  if(s.status==='error'){v.innerHTML='<div class="st">'+L.err+esc(s.msg)+(s.hint?'<br><small>'+esc(s.hint)+'</small>':'')+(s.retry?'<br><small>'+L.again+'</small>':'')+'</div>';return}
  if(s.status!=='ok'||!s.deck)return;
  const d=s.deck;
- v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+(d.fromProfile?' <small>'+esc(L.prof)+'</small>':'')+'</div>'+pl(d)+'<div class="g">'+
+ v.innerHTML='<div class="who"><span>'+esc(d.player)+'</span> · '+esc(d.clan||'—')+(d.fromProfile?' <small>'+esc(L.prof)+'</small>':'')+(d.modeMiss?' <small>'+esc(L.mm)+'</small>':'')+'</div>'+pl(d)+'<div class="g">'+
  d.cards.map(c=>'<div class="k'+(c.evo?' evo':'')+(c.hero?' hero':'')+'"><img src="'+esc(c.icon)+'" alt="">'+(c.cost?'<i>'+esc(c.cost)+'</i>':'')+(c.lvl>0?'<b'+(c.lvl>=16?' class="mx"':'')+'>'+esc(c.lvl)+'</b>':'')+'</div>').join('')+
  '</div><div class="f"><span>AVG ⚡ '+esc(d.avg)+'</span><span>'+esc((d.towers||[]).join(' / '))+'</span></div>'+tmr(s);
 }
