@@ -54,6 +54,7 @@ private const val CF_WAIT_MS = 20_000L
 private const val SEARCH_CF_WAIT_MS = 6_000L
 // Пропуск Cloudflare подтверждаем заново, если прошло больше 20 минут (пока оверлей открыт)
 private const val WARM_REFRESH_MS = 20 * 60_000L
+private val MODES = setOf("trophies", "league", "tournament", "challenge")
 private const val RL_PAUSE_MS = 15 * 60_000L   // после ошибки 1015 на сайт не ходим столько
 private const val SITE_GAP_MS = 10_000L         // не чаще одного поиска по сайту за это время
 // Потолок поиска от нажатия кнопки: игрока ищем до 8,5 с (не меньше 4 с на сам поиск), колоду добираем ещё 2 с
@@ -109,6 +110,7 @@ class CaptureService : Service() {
             "lang" -> main.post { web?.evaluateJavascript("setLang('" + Lang.cur() + "')", null) }
             "o_alpha", "o_scale", "o_theme", "o_color" -> main.post { applyStyle() }
             "o_collapsed" -> main.post { applyCollapsed(sp.getBoolean("o_collapsed", false)) }
+            "mode" -> main.post { web?.evaluateJavascript("try{curM='" + curMode() + "';buildModes()}catch(e){}", null) }
             "cf_open" -> main.post { ovRoot?.visibility = if (sp.getBoolean("cf_open", false)) View.GONE else View.VISIBLE }
             // проверка RoyaleApi пройдена в CheckActivity: пауза поиска по сайту снимается, повторы подхватят пропуск сами
             "cf_ok_ts" -> {
@@ -184,7 +186,11 @@ class CaptureService : Service() {
 
     private fun ovPrefs() = getSharedPreferences("eurus", MODE_PRIVATE)
     /** Режим игры с главного экрана; читается при каждом поиске, поэтому смена режима действует сразу. */
-    private fun curMode(): String = ovPrefs().getString("mode", "trophies")?.takeIf { it in setOf("trophies", "league", "tournament") } ?: "trophies"
+    private fun curMode(): String = ovPrefs().getString("mode", "trophies")?.takeIf { it in MODES } ?: "trophies"
+    /** Поиск, который идёт сейчас (его отменяют при новом поиске). */
+    @Volatile private var runApi: ApiClient? = null
+    /** Новый ApiClient на каждый поиск: режим, число, срок и флаг отмены у каждого поиска свои. Общие только кэши и потоки. */
+    private fun freshApi(): ApiClient = ApiClient(ovPrefs().getString("token", "") ?: "").also { it.mode = curMode() }
     private fun ovScale() = ovPrefs().getInt("o_scale", 100).coerceIn(70, 140) / 100f
     private fun ovAlpha() = ovPrefs().getInt("o_alpha", 100).coerceIn(40, 100) / 100f
     private fun ovAccent(): Int = try { Color.parseColor(ovPrefs().getString("o_color", "#00F0FF")) } catch (_: Exception) { 0xFF00F0FF.toInt() }
@@ -207,7 +213,7 @@ class CaptureService : Service() {
         ovMini?.setColor(acc)
         ovMini?.right = ovRight
         if (ovCollapsed) { lp.width = tabW; lp.height = WindowManager.LayoutParams.WRAP_CONTENT }
-        else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (230 * dm.density * sc).toInt() }
+        else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (246 * dm.density * sc).toInt() }
         val h = if (ovCollapsed) tabH else lp.height
         lp.x = lp.x.coerceIn(0, maxOf(0, dm.widthPixels - lp.width))
         // свёрнутая полоска и только что развёрнутое окно прижаты к своему краю
@@ -246,7 +252,7 @@ class CaptureService : Service() {
         val w = WebView(this).apply {
             setBackgroundColor(0)
             settings.javaScriptEnabled = true
-            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun style(): String = styleJson(); @android.webkit.JavascriptInterface fun check() { main.post { openCheck() } } }, "Android")
+            addJavascriptInterface(object { @android.webkit.JavascriptInterface fun scan() { exec.execute { scanOnce() } }; @android.webkit.JavascriptInterface fun calib() { startCalibration() }; @android.webkit.JavascriptInterface fun pick(tag: String) { exec.execute { pickDeck(tag) } }; @android.webkit.JavascriptInterface fun lang(): String = Lang.cur(); @android.webkit.JavascriptInterface fun style(): String = styleJson(); @android.webkit.JavascriptInterface fun check() { main.post { openCheck() } }; @android.webkit.JavascriptInterface fun mode(): String = curMode(); @android.webkit.JavascriptInterface fun setMode(m: String) { if (m in MODES) ovPrefs().edit().putString("mode", m).apply() } }, "Android")
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
             webViewClient = object : WebViewClient() {
                 // иконки карт отдаём из файлов на телефоне (при первом показе скачиваются и сохраняются)
@@ -293,7 +299,7 @@ class CaptureService : Service() {
         val mini = EdgeTab(this).apply { visibility = View.GONE }
         ovMini = mini
         val lp = WindowManager.LayoutParams(
-            dp(220), dp(230), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            dp(220), dp(246), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = prefs.getInt("ox", dp(8)); y = prefs.getInt("oy", dp(150)) }
@@ -421,18 +427,18 @@ class CaptureService : Service() {
     private fun acquireImage(): Image? {
         val ps = powerSave()
         var img: Image? = null
-        for (k in 0 until (if (ps) 14 else 8)) {
+        for (k in 0 until (if (ps) 70 else 40)) {   // опрос каждые 30 мс (было 150): кадр отдаём сразу, как он пришёл; общий потолок тот же
             img = reader?.acquireLatestImage()
             if (img != null) break
-            Thread.sleep(150)
+            Thread.sleep(30)
         }
         if (img == null && ps) {
             capForced = true
             try { vd?.setSurface(null); vd?.setSurface(reader?.surface) } catch (_: Throwable) {}
-            for (k in 0 until 8) {
+            for (k in 0 until 40) {
                 img = reader?.acquireLatestImage()
                 if (img != null) break
-                Thread.sleep(150)
+                Thread.sleep(30)
             }
         }
         return img
@@ -658,8 +664,7 @@ class CaptureService : Service() {
         try {
             push(JSONObject().put("status", "searching").put("nick", "…"))
             val t1 = System.currentTimeMillis()
-            api!!.mode = curMode()
-            val deck = api!!.deck(tag)
+            val deck = freshApi().deck(tag)
             val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
             if (deck != null) { Stats.report(this, 0, 1, -1, lastScript); buzz() }
             push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
@@ -914,8 +919,7 @@ class CaptureService : Service() {
                         searchDeadline = sd
                         noClanSearch = c.clans.isEmpty() && c.clanTag == null
                         val out = try {
-                            api!!.mode = curMode()
-                            api!!.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null, c.shown) { q, ok -> siteSearch(q, ok) }
+                            freshApi().also { runApi = it }.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null, c.shown) { q, ok -> siteSearch(q, ok) }
                         } catch (e: Exception) {
                             val m = e.message ?: ""
                             if (m.startsWith("API 401") || m.startsWith("API 403")) return@Runnable  // токен или IP не подходят: повторять бессмысленно
@@ -954,7 +958,7 @@ class CaptureService : Service() {
     private fun scanOnce() {
         // новый поиск отменяет фоновые повторы и ждёт, пока они отпустят поиск
         retryGen++
-        if (retryActive) { api?.cancel(); var w = 0; while (busy.get() && w < 40) { Thread.sleep(100); w++ } }
+        if (retryActive) { runApi?.cancel(); var w = 0; while (busy.get() && w < 40) { Thread.sleep(100); w++ } }
         lastCtx = null
         if (!busy.compareAndSet(false, true)) return
         try {
@@ -982,13 +986,14 @@ class CaptureService : Service() {
             var fastClan = false
             var clanBlank = false   // полоска клана пустая: клана нет или он не на кадре
             var shownNum: Int? = null   // число под кланом (кубки или медали)
+            val needNum = curMode() !in setOf("tournament", "challenge")   // в Турнире и Испытании число не проверяется, читать его незачем
             val tm = StringBuilder()    // время этапов для debug.txt
             val dbgOn = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
             val dbg = StringBuilder()
             // До трёх кадров: следующий берём, только если ник прочитан неуверенно
             for (attempt in 0 until 3) {
                 val tg0 = System.currentTimeMillis()
-                val fr = grabStrips(shownNum == null)
+                val fr = grabStrips(needNum && shownNum == null)
                 if (fr == null) {
                     if (!gotFrame) {
                         Stats.report(this, 0, 0, Stats.R_NR)
@@ -1004,25 +1009,30 @@ class CaptureService : Service() {
                 // Строку клана читаем всегда: по тексту надёжнее отличить «Не в клане» от настоящего клана, чем по значку
                 val needClan = attempt == 0 || (clanLists.all { it.isEmpty() } && !TextUtil.isNoClan(clanRaw))
                 val clanF = if (needClan) ioPool.submit(java.util.concurrent.Callable { ocr.read(fr.clan, retry, false) }) else null
+                // число под кланом читается параллельно с ником и кланом (раньше шло после ника отдельным шагом)
+                val numBmp = fr.num
+                var numLate = false
+                val numF = if (needNum && shownNum == null && numBmp != null)
+                    ioPool.submit(java.util.concurrent.Callable<Int?> { try { ocr.readNumber(numBmp) } catch (_: Throwable) { null } }) else null
                 val tn0 = System.currentTimeMillis()
                 val nickR = ocr.read(fr.nick, retry, true)
                 tm.append(", nick ${System.currentTimeMillis() - tn0}")
-                if (shownNum == null && fr.num != null) {
-                    val tu0 = System.currentTimeMillis()
-                    shownNum = try { ocr.readNumber(fr.num) } catch (_: Throwable) { null }
-                    tm.append(", num ${System.currentTimeMillis() - tu0}")
-                }
                 val tc0 = System.currentTimeMillis()
                 // ник уверенный: клан ждём недолго, иначе поиск стартует без него (тогда сайт пойдёт сразу)
                 var clanLate = false
                 val clanR = try { clanF?.get(if (nickR.sure) 2_500L else 6_000L, TimeUnit.MILLISECONDS) } catch (_: Exception) { clanLate = true; clanF?.cancel(true); null }
                 tm.append(", clanwait ${System.currentTimeMillis() - tc0}; ")
+                if (numF != null) {
+                    val tu0 = System.currentTimeMillis()
+                    shownNum = try { numF.get(1_500L, TimeUnit.MILLISECONDS) } catch (_: Exception) { numLate = true; numF.cancel(true); null }
+                    tm.append("num ${System.currentTimeMillis() - tu0}; ")
+                }
                 if (dbgOn) {
                     dbg.append("#${attempt + 1} nick: ${nickR.dbg}\n")
                     if (clanR != null) dbg.append("#${attempt + 1} clan: ${clanR.dbg}\n")
                     if (attempt == 0) { saveDbg(fr.nick, "eurus_nick_$t0.png"); saveDbg(fr.clan, "eurus_clan_$t0.png") }
                 }
-                fr.num?.recycle(); fr.nick.recycle(); if (!clanLate) fr.clan.recycle() // если распознаватель ещё читает полоску клана, её не трогаем
+                if (!numLate) fr.num?.recycle(); fr.nick.recycle(); if (!clanLate) fr.clan.recycle() // если распознаватель ещё читает полоску клана, её не трогаем
                 // повторный кадр дал те же варианты, что и предыдущий: ещё один ничего не изменит
                 val rawSk = nickR.raw.map { TextUtil.skeleton(it) }.toSet()
                 val same = attempt > 0 && prevRaw != null && rawSk == prevRaw
@@ -1032,7 +1042,7 @@ class CaptureService : Service() {
                 if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw); if (clanR.fast) fastClan = true; if (clanR.dbg == OCR_BLANK) clanBlank = true }
                 // два кадра с чем-то прочитанным хватает; третий нужен, только если пока ничего не прочитано
                 if (nickR.sure || same || (attempt >= 1 && nickLists.any { it.isNotEmpty() })) break
-                Thread.sleep(200)
+                Thread.sleep(80)
             }
             // Клан есть, если прочитан осмысленный текст (и это не «Не в клане»). Значок решает, только когда текст не читается.
             val clanTexts = mergeCands(clanLists).filterNot { TextUtil.isNoClan(listOf(it)) }
@@ -1041,7 +1051,7 @@ class CaptureService : Service() {
             // Цифра могла потеряться на кадре («809» вместо «8092»): если число короче 4 цифр или не прочитано, читаем ещё раз по свежему кадру
             // и берём более длинное
             val n1 = shownNum
-            if (n1 == null || n1 < 1000) {
+            if (needNum && (n1 == null || (n1 < 1000 && curMode() == "trophies"))) {
                 val tu1 = System.currentTimeMillis()
                 val fr2 = try { grabStrips(true) } catch (_: Throwable) { null }
                 if (fr2 != null) {
@@ -1080,8 +1090,7 @@ class CaptureService : Service() {
             val doClan = !noClan && clanTag == null && !clanBlank && (fastClan || clans.isEmpty())
             val moreF = if (fastNick || doClan) ioPool.submit(java.util.concurrent.Callable<ApiClient.Extra> { rereadAll(nicksNow, clansNow, fastNick, doClan) }) else null
             val tl0 = System.currentTimeMillis()
-            api!!.mode = curMode()
-            val out = api!!.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF, shownNum) { q, ok -> siteSearch(q, ok) }
+            val out = freshApi().also { runApi = it }.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF, shownNum) { q, ok -> siteSearch(q, ok) }
             tm.append("lookup ${System.currentTimeMillis() - tl0}")
             lastTm = tm.toString()
             moreF?.cancel(false)

@@ -50,6 +50,7 @@ object Lang {
         "mode_title" to ("Режим игры" to "Game mode"),
         "mode_trophies" to ("Кубки" to "Trophies"),
         "mode_league" to ("Лига" to "League"),
+        "mode_challenge" to ("Испытание" to "Challenge"),
         "mode_tournament" to ("Турнир" to "Tournament"),
         "mode_note" to ("Выбери режим, в котором сейчас играешь: от него зависит, как проверяется число под кланом и какая колода показывается. Можно менять в любой момент, даже когда приложение запущено." to
             "Pick the mode you are playing right now: it decides how the number under the clan is checked and which deck is shown. You can change it any time, even while the app is running."),

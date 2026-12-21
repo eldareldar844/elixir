@@ -41,12 +41,6 @@ class ApiClient(private val token: String) {
 
     private val base = "https://proxy.royaleapi.dev/v1"
     // Общий потолок поиска ~10 с, поэтому один запрос не держим дольше 3 с (плюс один быстрый повтор)
-    private val http = OkHttpClient.Builder().connectTimeout(3, TimeUnit.SECONDS).callTimeout(3, TimeUnit.SECONDS)
-        .connectionPool(okhttp3.ConnectionPool(4, 10, TimeUnit.MINUTES)).build()
-    // Запросы кланов и участников: не больше 6 одновременно, иначе прокси отвечает 429
-    private val pool = Executors.newFixedThreadPool(6)
-    // Пути поиска (клан, сайт) и профиль игрока идут отдельно от pool, чтобы запросы кланов их не вытесняли
-    private val orch = Executors.newCachedThreadPool()
     // Время, после которого новые запросы не начинаем (ставится в lookup и deck)
     @Volatile private var hardDeadline = Long.MAX_VALUE
     // Отмена текущего поиска (новый поиск по кнопке): новые запросы не начинаем, ожидание прерываем
@@ -59,14 +53,13 @@ class ApiClient(private val token: String) {
     private fun modeTypes(): Set<String> = when (mode) {
         "league" -> setOf("pathoflegend")
         "tournament" -> setOf("tournament")
+        "challenge" -> setOf("challenge")
         else -> setOf("pvp")
     }
-    private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
 
-    // Что ответил API на поиск клана (для файла диагностики)
-    private val dbgNotes = java.util.Collections.synchronizedList(ArrayList<String>())
+    // Что ответил API на поиск клана (для файла диагностики): список dbgNotes лежит в companion
     fun drainNotes(): String { synchronized(dbgNotes) { val r = dbgNotes.joinToString("; "); dbgNotes.clear(); return r } }
 
     // Один быстрый повтор при обрыве связи или таймауте; ошибки самого API (403, 404...) не повторяем.
@@ -415,10 +408,26 @@ class ApiClient(private val token: String) {
             .put("stats", stats ?: JSONObject.NULL)
             .put("mode", b.optJSONObject("gameMode")?.optString("name") ?: "")
             .put("avg", if (n > 0) Math.round(sum * 10.0 / n) / 10.0 else JSONObject.NULL)
-            .put("cards", cards).put("towers", towers).put("fromProfile", fromProfile).put("modeMiss", modeMiss)
+            .put("cards", cards).put("towers", towers).put("fromProfile", fromProfile).put("modeMiss", modeMiss).put("form", recentForm(log))
     }
 
     /** Колода по известному тегу (когда пользователь выбрал игрока из списка). */
+    /** Результаты последних 5 завершённых боёв выбранного режима: ✅ победа, ❌ поражение (ничья не показывается). Первым идёт самый свежий. */
+    private fun recentForm(log: org.json.JSONArray): String {
+        val want = modeTypes()
+        val sb = StringBuilder(); var n = 0
+        for (j in 0 until log.length()) {
+            if (n >= 5) break
+            val b = log.optJSONObject(j) ?: continue
+            if (b.optString("type", "").lowercase() !in want) continue
+            val my = b.optJSONArray("team")?.optJSONObject(0)?.optInt("crowns", -1) ?: -1
+            val op = b.optJSONArray("opponent")?.optJSONObject(0)?.optInt("crowns", -1) ?: -1
+            if (my < 0 || op < 0 || my == op) continue
+            sb.append(if (my > op) "✅" else "❌"); n++
+        }
+        return sb.toString()
+    }
+
     fun deck(tag: String): JSONObject? { hardDeadline = System.currentTimeMillis() + 8_000; return lastDeck(tag) }
 
     /** Адреса иконок всех карт (обычные и эволюции), чтобы заранее положить их в кэш на телефоне. */
@@ -436,6 +445,17 @@ class ApiClient(private val token: String) {
     }
 
     companion object {
+        // Общее для всех поисков: клиент, потоки и кэши. Сам ApiClient создаётся заново на каждый поиск (см. freshApi в CaptureService),
+        // поэтому режим, число под кланом, срок и флаг отмены у каждого поиска свои и не путаются при повторе и новом поиске.
+        private val http = OkHttpClient.Builder().connectTimeout(3, TimeUnit.SECONDS).callTimeout(3, TimeUnit.SECONDS)
+            .connectionPool(okhttp3.ConnectionPool(4, 10, TimeUnit.MINUTES)).build()
+        // Запросы кланов и участников: не больше 6 одновременно, иначе прокси отвечает 429
+        private val pool = Executors.newFixedThreadPool(6)
+        // Пути поиска (клан, сайт) и профиль игрока идут отдельно от pool, чтобы запросы кланов их не вытесняли
+        private val orch = Executors.newCachedThreadPool()
+        private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
+        private val tagCache = ConcurrentHashMap<String, String>()
+        private val dbgNotes = java.util.Collections.synchronizedList(ArrayList<String>())
         /** Максимальный уровень карты в игре (с ноября 2025 это 16). */
         const val LEVEL_CAP = 16
 
@@ -504,7 +524,6 @@ class ApiClient(private val token: String) {
     }
 
     // Уже найденные игроки: повторная встреча с тем же соперником открывается без поиска
-    private val tagCache = ConcurrentHashMap<String, String>()
     private fun cacheKey(nicks: List<String>, clans: List<String>): String {
         val n = TextUtil.skeleton(nicks.firstOrNull() ?: "")
         return if (n.length < 3) "" else n + "|" + TextUtil.skeleton(clans.firstOrNull() ?: "")
@@ -522,7 +541,7 @@ class ApiClient(private val token: String) {
     // В лиге число это медали (до 4000), они берутся из профиля.
     private fun numberFits(n: Int, stats: JSONObject?): Boolean? {
         if (stats == null) return null
-        if (mode == "tournament") return null   // турнирные кубки в профиле не хранятся: сверить нечем
+        if (mode == "tournament" || mode == "challenge") return null   // кубки турнира и испытания в профиле не хранятся: сверить нечем
         val t = stats.optInt("trophies", -1); val med = stats.optInt("medals", -1); val league = stats.optInt("league", 0)
         if (t < 0 && med < 0) return null
         if (mode == "trophies") return if (t < 0) null else trophyFits(n, t)
@@ -711,6 +730,7 @@ class ApiClient(private val token: String) {
                     if (numberFits(shown, d.optJSONObject("stats")) != false) { d2 = d; t2 = a; break }
                 }
                 if (d2 != null) { deck = d2; tag = t2; verified = true }
+                else if (nameSim >= 0.75) { deck.put("numMiss", true) }   // ник почти совпал, а число нет (возможно, выбран не тот режим): колоду показываем с пометкой
                 else { numNote = Lang.t("d_numbad", shown); deck = null; tag = null }
             } else verified = ok == true
         }

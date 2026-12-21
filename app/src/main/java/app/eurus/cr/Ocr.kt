@@ -2,6 +2,7 @@ package app.eurus.cr
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.graphics.Color
 import com.googlecode.tesseract.android.TessBaseAPI
 import com.google.android.gms.tasks.Task
@@ -247,6 +248,39 @@ class Ocr(private val dir: File) {
 
     // Пустая полоска (на кадре клана нет текста): доля тёмных пикселей (обводка букв) в нижних 65% меньше 0,8%.
     // У настоящей строки клана она от 2,5%, у пустой около 0,2%. Читать из пустоты мусор и ждать по нему сайт незачем.
+    /** Общая рамка всех строк, найденных ML Kit (в пикселях картинки, которую ему отдали). */
+    private fun linesBox(t: Text): Rect? {
+        var r: Rect? = null
+        for (b in t.textBlocks) for (l in b.lines) {
+            val bb = l.boundingBox ?: continue
+            if (r == null) r = Rect(bb) else r.union(bb)
+        }
+        return r
+    }
+
+    /**
+     * Где на полоске ника лежат буквы по цвету (те же пороги, что в colorMask): [левый край, правый край, высота строки] в пикселях полоски.
+     * Нужно, чтобы понять, всё ли из написанного прочитал латинский распознаватель.
+     */
+    private fun inkSpan(src: Bitmap): IntArray? {
+        val w = src.width; val h = src.height
+        if (w < 16 || h < 12) return null
+        val px = IntArray(w * h); src.getPixels(px, 0, w, 0, 0, w, h)
+        val col = IntArray(w); val row = IntArray(h)
+        for (y in 0 until h) for (x in 0 until w) {
+            val c = px[y * w + x]
+            val r = c shr 16 and 255; val g = c shr 8 and 255; val b = c and 255
+            val mx = maxOf(r, maxOf(g, b)); val mn = minOf(r, minOf(g, b))
+            val sat = if (mx == 0) 0f else (mx - mn).toFloat() / mx
+            if (mx / 255f >= 0.62f && sat >= 0.38f) { col[x]++; row[y]++ }
+        }
+        var l = -1; var rr = -1; var t = -1; var bt = -1
+        for (x in 0 until w) if (col[x] >= 2) { if (l < 0) l = x; rr = x }
+        for (y in 0 until h) if (row[y] >= 2) { if (t < 0) t = y; bt = y }
+        if (l < 0 || t < 0) return null
+        return intArrayOf(l, rr, bt - t + 1)
+    }
+
     private fun isBlankStrip(strip: Bitmap): Boolean {
         val w = strip.width; val h = strip.height
         if (w < 16 || h < 12) return false
@@ -270,10 +304,19 @@ class Ocr(private val dir: File) {
         fun await(t: Task<Text>): String =
             try { clean(Tasks.await(t, 5, TimeUnit.SECONDS).text) } catch (_: Exception) { "" }
 
+        // Кириллица или арабский вместе с латиницей («Евгений_Pro»): латинский распознаватель рисует вместо них «похожие»
+        // латинские буквы, и результат выглядит чисто латинским и уверенным. Paddle читает все эти алфавиты сразу, поэтому
+        // для ника запускаем его параллельно с ML Kit (на скорость почти не влияет) и сверяем результаты.
+        val padF = if (nickLine && paddle.ready()) extraPool.submit(java.util.concurrent.Callable<Pair<String, Int>?> { try { paddle.read(strip, true) } catch (_: Throwable) { null } }) else null
         val latTask = latin.process(img)
         val maskBmp = colorMask(strip, nickLine)
         val maskTask = latin.process(InputImage.fromBitmap(maskBmp, 0))
-        val lat = await(latTask)
+        var latBox: Rect? = null
+        val lat = try {
+            val tx = Tasks.await(latTask, 5, TimeUnit.SECONDS)
+            latBox = linesBox(tx)
+            clean(tx.text)
+        } catch (_: Exception) { "" }
         val maskFirst = await(maskTask)
         val tMl = el()
         var maskT = maskFirst
@@ -291,7 +334,19 @@ class Ocr(private val dir: File) {
         val maskOk = TextUtil.isCleanLatin(maskT) && TextUtil.plausible(maskT)
         // обе картинки дали примерно одно и то же = латиница уверенная
         val agree = latOk && maskOk && TextUtil.sim(lat, maskT) >= 0.75
-        val latSure = latOk && TextUtil.core(lat).length >= 3 && (maskFirst.isBlank() || agree)
+        // Ник «日本語Eurus»: латинский распознаватель читает только «Eurus» и выглядит уверенным, а иероглифов не видит.
+        // Если слева или справа от найденного латинского текста остаётся нечитанное место шириной с символ, в нике есть ещё буквы:
+        // быстрый латинский путь не годится, подключаем китайский/японский/корейский распознаватели.
+        val span = if (nickLine) inkSpan(strip) else null
+        val lb = latBox
+        val partialLat = span != null && lb != null && latOk && run {
+            val bl = lb.left / 2f; val br = lb.right / 2f      // картинка для ML Kit увеличена вдвое
+            val unit = span[2].toFloat()                        // высота букв примерно равна ширине одного иероглифа
+            (bl - span[0]) > unit * 0.7f || (span[1] - br) > unit * 0.7f
+        }
+        val pd = padF?.let { try { it.get(1_500L, TimeUnit.MILLISECONDS) } catch (_: Exception) { null } }
+        val padScript = pd != null && pd.second >= 80 && TextUtil.hasCyrArab(pd.first) && TextUtil.plausible(pd.first)
+        val latSure = latOk && TextUtil.core(lat).length >= 3 && (maskFirst.isBlank() || agree) && !partialLat && !padScript
 
         // Строку клана Tesseract читает всегда: латинский распознаватель любит выдавать кириллицу за латиницу
         // («PyccKne» вместо «Русские»). Если чисто кириллический результат Tesseract похож на латинский по скелету букв,
@@ -304,7 +359,7 @@ class Ocr(private val dir: File) {
         }
         val te = trEarly
         val cyrWins = latSure && te != null && te.second >= 55 && TextUtil.pureCyr(te.first) && TextUtil.sim(lat, te.first) >= 0.6
-        val dbgHead = "lat=[$lat] mask=[$maskT]" + (if (te != null) " tess=[${te.first}]/${te.second}" else "")
+        val dbgHead = "lat=[$lat] mask=[$maskT]" + (if (partialLat) " partial" else "") + (if (padScript && pd != null) " pad=[${pd.first}]/${pd.second}" else "") + (if (te != null) " tess=[${te.first}]/${te.second}" else "")
 
         if (latSure && !full) {
             big.recycle()
@@ -357,6 +412,8 @@ class Ocr(private val dir: File) {
         if (jaKana) ordered.add(jaT)
         if (koClean) ordered.add(koT)
         if (zhHan) ordered.add(zhT)
+        // латиница прочитала только часть ника: полное чтение (иероглифы + латиница) важнее обрезка, ставим его первым
+        if (partialLat) ordered.addAll(0, listOfNotNull(if (jaKana) jaT else null, if (zhHan) zhT else null, if (koClean) koT else null))
         if (TextUtil.hasDeva(dvT) && !TextUtil.mixedScripts(dvT)) ordered.add(dvT)
         // 4) нечистая латиница и всё остальное от Tesseract
         if (!latOk) ordered.add(lat)
@@ -441,7 +498,7 @@ class Ocr(private val dir: File) {
             // всё, что вернули дополнительные модели (вид:уверенность:текст), и время этапов: ML Kit, до моделей, модели, всего
             (if (xr.isNotEmpty()) " x=[" + xr.joinToString(",") { "${it.kind}:${it.conf}:${it.text}" } + "]" else "") +
             " ⏱ml$tMl pre$tX0 x${tX1 - tX0} all${el()}ms"
-        return Result(cands, raw, tessSure || latSure || extraSure, dbg = dbg)
+        return Result(cands, raw, tessSure || latSure || extraSure || (partialLat && (jaKana || zhHan || koClean)), dbg = dbg)
     }
 
     /** Убирает повторы; для ника добавляет варианты без мусора по краям (значок, рамка) после основных. */

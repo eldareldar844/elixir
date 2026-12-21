@@ -53,6 +53,7 @@ class MainActivity : Activity() {
     private lateinit var subStatus: TextView
     private lateinit var areaStatus: TextView
     private lateinit var cfStatus: TextView
+    private var shownMode = "trophies"   // режим, с которым нарисован экран: если в оверлее его сменили, экран перерисуем
     private lateinit var modelStatus: TextView
     private lateinit var modelBar: ProgressBar
     private lateinit var modelBtn: TextView
@@ -256,13 +257,14 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
         }
-        for ((key, label) in listOf("trophies" to "mode_trophies", "league" to "mode_league", "tournament" to "mode_tournament")) {
+        shownMode = curMode
+        for ((key, label) in listOf("trophies" to "mode_trophies", "league" to "mode_league", "tournament" to "mode_tournament", "challenge" to "mode_challenge")) {
             val on = curMode == key
             modeRow.addView(TextView(this).apply {
-                text = Lang.t(label); gravity = Gravity.CENTER; textSize = 13.5f; typeface = Typeface.DEFAULT_BOLD
+                text = Lang.t(label); gravity = Gravity.CENTER; textSize = 11.5f; typeface = Typeface.DEFAULT_BOLD; maxLines = 1
                 setTextColor(if (on) Color.parseColor("#031022") else cyan)
                 background = if (on) shape(cyan, 12) else shape(Color.TRANSPARENT, 12, cyan, 1)
-                layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(6) }
+                layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(4) }
                 isClickable = true
                 setOnClickListener { if (!on) { prefs.edit().putString("mode", key).apply(); recreate() } }
                 pressFeedback(this)
@@ -504,6 +506,7 @@ class MainActivity : Activity() {
         super.onResume()
         refreshUi()
         Access.refresh(this) { refreshUi() }
+        if ((prefs.getString("mode", "trophies") ?: "trophies") != shownMode) { recreate(); return }
         refreshModels()
         if (Models.running) { uiH.removeCallbacks(modelTick); uiH.post(modelTick) }
     }
