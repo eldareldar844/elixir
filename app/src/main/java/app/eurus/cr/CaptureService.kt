@@ -56,7 +56,8 @@ private const val SEARCH_CF_WAIT_MS = 6_000L
 private const val WARM_REFRESH_MS = 20 * 60_000L
 private val MODES = setOf("trophies", "league", "tournament", "challenge")
 private const val RL_PAUSE_MS = 15 * 60_000L   // после ошибки 1015 на сайт не ходим столько
-private const val SITE_GAP_MS = 10_000L         // не чаще одного поиска по сайту за это время
+private const val SITE_GAP_RETRY_MS = 12_000L  // между повторами фонового поиска страницу сайта грузим не чаще
+private const val SITE_LOADS_PER_RUN = 2        // за один поиск страницу сайта грузим не больше раз (основной круг и круг с перечитанными вариантами ника)
 // Потолок поиска от нажатия кнопки: игрока ищем до 8,5 с (не меньше 4 с на сам поиск), колоду добираем ещё 2 с
 private const val SEARCH_BUDGET_MS = 8_500L
 // Если колоду за потолок найти не удалось (сайт недоступен, не хватило времени, сбой сети), поиск идёт сам не дольше 4 минут
@@ -87,6 +88,9 @@ class CaptureService : Service() {
     @Volatile private var cfSkipUntil = 0L
     @Volatile private var rlUntil = 0L      // сайт заблокировал IP по частоте запросов (Cloudflare 1015): до этого времени запросов к нему нет
     @Volatile private var lastSiteMs = 0L
+    @Volatile private var siteLoads = 0         // сколько раз страницу сайта загрузили в текущем поиске
+    @Volatile private var siteGapMs = 0L        // пауза перед первой загрузкой в поиске (для повторов больше)
+    @Volatile private var siteWhy = ""          // почему поиск по сайту не дал ответа (для debug.txt)
     private fun rlMinutes(): Int = (((rlUntil - System.currentTimeMillis()) + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
     private fun rateLimitedNow() { rlUntil = System.currentTimeMillis() + RL_PAUSE_MS; cfSkipUntil = rlUntil; cfHit = true }
     @Volatile private var searchDeadline = Long.MAX_VALUE // до какого момента ищем игрока в текущем поиске
@@ -213,7 +217,7 @@ class CaptureService : Service() {
         ovMini?.setColor(acc)
         ovMini?.right = ovRight
         if (ovCollapsed) { lp.width = tabW; lp.height = WindowManager.LayoutParams.WRAP_CONTENT }
-        else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (246 * dm.density * sc).toInt() }
+        else { lp.width = (220 * dm.density * sc).toInt(); lp.height = (262 * dm.density * sc).toInt() }
         val h = if (ovCollapsed) tabH else lp.height
         lp.x = lp.x.coerceIn(0, maxOf(0, dm.widthPixels - lp.width))
         // свёрнутая полоска и только что развёрнутое окно прижаты к своему краю
@@ -299,7 +303,7 @@ class CaptureService : Service() {
         val mini = EdgeTab(this).apply { visibility = View.GONE }
         ovMini = mini
         val lp = WindowManager.LayoutParams(
-            dp(220), dp(246), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            dp(220), dp(262), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START; x = prefs.getInt("ox", dp(8)); y = prefs.getInt("oy", dp(150)) }
@@ -448,9 +452,14 @@ class CaptureService : Service() {
     private fun buzz() {
         try {
             if (!getSharedPreferences("eurus", MODE_PRIVATE).getBoolean("vibrate", true)) return
-            val eff = VibrationEffect.createOneShot(70, VibrationEffect.DEFAULT_AMPLITUDE)
-            if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java)?.defaultVibrator?.vibrate(eff)
-            else (getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator)?.vibrate(eff)
+            val eff = VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE)
+            val v: Vibrator? = if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java)?.defaultVibrator
+                else getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            if (v == null || !v.hasVibrator()) return
+            // Обычную вибрацию приложений система глушит в режиме «Не беспокоить» и в беззвучном режиме: вибрируем с атрибутами будильника
+            if (Build.VERSION.SDK_INT >= 33) v.vibrate(eff, android.os.VibrationAttributes.createForUsage(android.os.VibrationAttributes.USAGE_ALARM))
+            else v.vibrate(eff, android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_ALARM)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
         } catch (_: Throwable) {}
     }
 
@@ -553,10 +562,13 @@ class CaptureService : Service() {
         val cap = if (noClanSearch) searchDeadline - 1_200L else searchDeadline
         while (warming && System.currentTimeMillis() - start < waitMs && System.currentTimeMillis() < cap) Thread.sleep(100)
         if (warming && !hasClearance()) {
+            siteWhy = "прогрев идёт, проверка Cloudflare ещё не пройдена"
             cfWait = true; cfHit = true; cfSkipUntil = System.currentTimeMillis() + 8_000
             return null
         }
-        if (System.currentTimeMillis() - lastSiteMs < SITE_GAP_MS) return null   // слишком часто: Cloudflare блокирует такие запросы
+        if (siteLoads >= SITE_LOADS_PER_RUN) { siteWhy = "лимит загрузок за поиск"; return null }
+        if (siteLoads == 0 && System.currentTimeMillis() - lastSiteMs < siteGapMs) { siteWhy = "слишком скоро после прошлой загрузки"; return null }   // частые запросы Cloudflare блокирует
+        siteLoads++
         lastSiteMs = System.currentTimeMillis()
         searchLoaded = null
         loadGen++
@@ -572,7 +584,7 @@ class CaptureService : Service() {
             val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
             val o = try { JSONObject(JSONArray("[$raw]").getString(0)) } catch (e: Exception) { continue }
             val q = try { android.net.Uri.parse(o.optString("href")).getQueryParameter("q") } catch (e: Exception) { null }
-            if (o.optBoolean("rl")) { rateLimitedNow(); return null }   // ошибка 1015: ждать нечего
+            if (o.optBoolean("rl")) { siteWhy = "ошибка 1015 (частые запросы)"; rateLimitedNow(); return null }   // ошибка 1015: ждать нечего
             if (o.optBoolean("cf")) { sawCf = true; continue }   // проверка идёт: ждём, она проходит сама
             if (o.optBoolean("ok") && q == nick) {
                 if (sawCf) { cfSkipUntil = 0L; try { CookieManager.getInstance().flush() } catch (_: Throwable) {} }
@@ -580,6 +592,7 @@ class CaptureService : Service() {
                 return o.optString("txt")
             }
         }
+        siteWhy = if (sawCf) "проверка Cloudflare не прошла за ${waitMs / 1000} с" else if (searchLoaded == null) "страница не загрузилась за ${waitMs / 1000} с" else "страница загрузилась, но результат поиска не распознан"
         if (sawCf) {                           // проверка не прошла за отведённое время: недолго не пробуем снова
             cfWait = true; cfHit = true
             cfSkipUntil = System.currentTimeMillis() + 8_000
@@ -914,6 +927,7 @@ class CaptureService : Service() {
                         if (gen != retryGen) return@Runnable
                         tries++
                         cfHit = false; cfWait = false
+                        siteLoads = 0; siteGapMs = SITE_GAP_RETRY_MS; siteWhy = ""   // повтор: страницу сайта не чаще, чем раз в SITE_GAP_RETRY_MS
                         val t1 = System.currentTimeMillis()
                         val sd = t1 + 7_000L
                         searchDeadline = sd
@@ -974,6 +988,8 @@ class CaptureService : Service() {
             push(JSONObject().put("status", "searching").put("nick", "…"))
             cfHit = false
             cfWait = false
+            siteLoads = 0; siteGapMs = 3_000L; siteWhy = ""   // новый поиск по кнопке: пауза минимальная
+            api?.drainNotes()                                   // заметки прошлых поисков в диагностике только путают
             captureOn()
             val t0 = System.currentTimeMillis()
             val nickLists = ArrayList<List<String>>()
@@ -1166,6 +1182,7 @@ class CaptureService : Service() {
             sb.append(ocrLog)
             sb.append("nicks=").append(nicks).append(" clans=").append(clans).append(" tag=").append(tag).append(" noClan=").append(noClan).append(" num=").append(lastNum).append('\n')
             sb.append("queries=").append(TextUtil.queryVariants(nicks)).append('\n')
+            sb.append("mode=").append(curMode()).append(if (siteWhy.isNotEmpty()) "  site: $siteWhy" else "").append('\n')
             api?.drainNotes()?.takeIf { it.isNotEmpty() }?.let { sb.append("clanapi: ").append(it).append('\n') }
             sb.append("result=").append(if (out.deck != null) "deck " + out.deck.optString("player") else "choices " + out.choices.joinToString { it.name + String.format(java.util.Locale.US, "(%.2f)", it.score) })
                 .append(" | ").append(out.diag).append(" | ocr ").append(tOcr).append(" ms, find ").append(tFind).append(" ms\n")

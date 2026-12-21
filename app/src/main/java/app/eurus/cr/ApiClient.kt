@@ -109,7 +109,7 @@ class ApiClient(private val token: String) {
 
     // Все кланы с похожим названием: варианты названия запрашиваем параллельно, только первая страница (100 кланов).
     // Лучшие по сходству и размеру, не больше 15. Как только найден почти точный клан, остальные ответы не ждём.
-    private fun clanCandidates(clan: String): List<ClanRef> {
+    private fun clanCandidates(clan: String, limit: Int = 15): List<ClanRef> {
         val thr = TextUtil.threshold(clan, 0.6)
         val variants = TextUtil.clanQueryVariants(clan)
         if (variants.isEmpty()) return emptyList()
@@ -144,7 +144,7 @@ class ApiClient(private val token: String) {
         if (found.isEmpty() && e0 != null) throw (e0 as? RuntimeException ?: RuntimeException(e0.message ?: Lang.t("e_api")))
         return found
             .sortedWith(compareByDescending<Pair<Double, JSONObject>> { it.first }.thenByDescending { it.second.optInt("members") })
-            .take(15).map { ClanRef(it.second.getString("tag"), it.second.getString("name"), it.first >= 0.85) }
+            .take(limit).map { ClanRef(it.second.getString("tag"), it.second.getString("name"), it.first >= 0.85) }
     }
 
     // Клан по тегу из строки «Клан: #8ROJOVPL». OCR мог потерять последний символ: пробуем дописать любой из 14 допустимых.
@@ -215,6 +215,7 @@ class ApiClient(private val token: String) {
             // уверенное совпадение есть: остальные кланы ещё недолго ждём, чтобы знать запасных (тёзок)
             if (best >= 0.92 && stopAt == Long.MAX_VALUE) stopAt = System.currentTimeMillis() + 1200
         }
+        dbgNotes.add("кланы (${clans.size}): " + clans.take(6).joinToString { it.name.take(14) } + ", участников $members")
         for (f in futs) f.cancel(true) // уверенное совпадение найдено: оставшиеся кланы не проверяем
         val e0 = err
         if (bestTag == null && members == 0 && e0 != null) throw RuntimeException(e0.cause?.message ?: e0.message ?: Lang.t("e_api"))
@@ -414,18 +415,21 @@ class ApiClient(private val token: String) {
     /** Колода по известному тегу (когда пользователь выбрал игрока из списка). */
     /** Результаты последних 5 завершённых боёв выбранного режима: ✅ победа, ❌ поражение (ничья не показывается). Первым идёт самый свежий. */
     private fun recentForm(log: org.json.JSONArray): String {
-        val want = modeTypes()
-        val sb = StringBuilder(); var n = 0
-        for (j in 0 until log.length()) {
-            if (n >= 5) break
-            val b = log.optJSONObject(j) ?: continue
-            if (b.optString("type", "").lowercase() !in want) continue
-            val my = b.optJSONArray("team")?.optJSONObject(0)?.optInt("crowns", -1) ?: -1
-            val op = b.optJSONArray("opponent")?.optJSONObject(0)?.optInt("crowns", -1) ?: -1
-            if (my < 0 || op < 0 || my == op) continue
-            sb.append(if (my > op) "✅" else "❌"); n++
+        // сначала бои выбранного режима; если их нет, то любые соревновательные (иначе при неверно выбранном режиме строка пустая)
+        for (want in listOf(modeTypes(), setOf("pvp", "pathoflegend", "tournament", "challenge"))) {
+            val sb = StringBuilder(); var n = 0
+            for (j in 0 until log.length()) {
+                if (n >= 5) break
+                val b = log.optJSONObject(j) ?: continue
+                if (b.optString("type", "").lowercase() !in want) continue
+                val my = b.optJSONArray("team")?.optJSONObject(0)?.optInt("crowns", -1) ?: -1
+                val op = b.optJSONArray("opponent")?.optJSONObject(0)?.optInt("crowns", -1) ?: -1
+                if (my < 0 || op < 0 || my == op) continue
+                sb.append(if (my > op) "✅" else "❌"); n++
+            }
+            if (sb.isNotEmpty()) return sb.toString()
         }
-        return sb.toString()
+        return ""
     }
 
     fun deck(tag: String): JSONObject? { hardDeadline = System.currentTimeMillis() + 8_000; return lastDeck(tag) }
@@ -531,8 +535,11 @@ class ApiClient(private val token: String) {
 
     // Число под строкой клана на экране совпадает с кубками игрока строго (без допуска): до 14000 кубков число то же, от 14000 до 14500
     // показывается кубки минус 14000, от 14500 до 15000 кубки минус 14500.
+    // В игре после 14000 кубков число на экране идёт заново с 0 до 500, а API отдаёт таким игрокам ровно 14000 (проверено по логам):
+    // число меньше 500 подходит игроку с 14000 и больше, выбрать одного из них по числу нельзя, решает сходство ника.
     private fun trophyFits(n: Int, t: Int): Boolean {
         if (t < 0) return false
+        if (n < 500 && t >= 14000) return true
         val shownT = if (t < 14000) t else if (t < 14500) t - 14000 else t - 14500
         return shownT == n
     }
@@ -591,8 +598,17 @@ class ApiClient(private val token: String) {
                     } else diag.add(Lang.t("d_tag", clanTag, 0))
                 }
                 if (winner.get() == null) for (c in clans.take(3)) {
-                    val hit = scanClans(nicks, clanCandidates(c))
+                    var hit = scanClans(nicks, clanCandidates(c))
                     diag.add(Lang.t("d_clan", c.take(14), hit.clans, hit.members))
+                    // Число от 1000 уверенно выбирает игрока, но в первых 15 кланах его нет: у названия много однофамильцев, смотрим следующие (до 40)
+                    if (hit.tag == null && mode == "trophies" && (shownNum ?: 0) >= 1000 && !cancelled) {
+                        val moreClans = clanCandidates(c, 40).drop(15)
+                        if (moreClans.isNotEmpty()) {
+                            val h2 = scanClans(nicks, moreClans)
+                            diag.add(Lang.t("d_clan", c.take(14), h2.clans, h2.members))
+                            if (h2.tag != null) hit = h2
+                        }
+                    }
                     if (hit.tag != null) { winner.compareAndSet(null, hit.tag); alts.addAll(hit.alts); break }
                     choices.addAll(hit.choices)
                 }
@@ -731,13 +747,15 @@ class ApiClient(private val token: String) {
                 }
                 if (d2 != null) { deck = d2; tag = t2; verified = true }
                 else if (nameSim >= 0.75) { deck.put("numMiss", true) }   // ник почти совпал, а число нет (возможно, выбран не тот режим): колоду показываем с пометкой
-                else { numNote = Lang.t("d_numbad", shown); deck = null; tag = null }
+                else { numNote = Lang.t("d_numbad", shown); found = listOf(Choice(pname, deck.optString("clan"), tag ?: "", nameSim)); deck = null; tag = null }
             } else verified = ok == true
         }
         if (deck != null && tag != null && ckey.isNotEmpty() && (shown == null || verified)) {
             if (tagCache.size > 200) tagCache.clear()
             tagCache[ckey] = tag
         }
+        dbgNotes.add("режим=$mode число=${shown ?: "нет"}")
+        deck?.let { d -> d.optJSONObject("stats")?.let { dbgNotes.add("найден ${d.optString("player")}: кубки в API ${it.optInt("trophies", -1)}, клан ${d.optString("clan")}") } }
         val dg = ArrayList(diag)
         if (numNote != null) dg.add(numNote)
         if (tag != null && deck == null) dg.add(Lang.t("err_nobattles"))
