@@ -67,9 +67,10 @@ class ApiClient(private val token: String) {
     private fun get(path: String): String {
         cache[path]?.let { if (System.currentTimeMillis() - it.first < 300_000) return it.second }
         var last: java.io.IOException? = null
-        for (attempt in 0 until 2) {
+        for (attempt in 0 until 3) {
             val rem = hardDeadline - System.currentTimeMillis()
             if (rem < 400 || cancelled) break
+            if (attempt > 0 && last != null) try { Thread.sleep(120) } catch (_: InterruptedException) { break }   // настоящий обрыв связи: повторяем, пока есть время
             val client = if (rem < 3000) http.newBuilder().callTimeout(rem, TimeUnit.MILLISECONDS).build() else http
             try {
                 val req = Request.Builder().url(base + path)
@@ -115,7 +116,7 @@ class ApiClient(private val token: String) {
         if (variants.isEmpty()) return emptyList()
         fun fetch(q: String): List<Pair<Double, JSONObject>> {
             val body = try { getOrNull("/clans?name=${enc(q)}&limit=100") ?: getOrNull("/clans?name=${enc(q)}&limit=10") }
-                catch (e: RuntimeException) { if (e.message?.contains("interrupted") != true) dbgNotes.add("${q.take(10)} -> ${e.message?.take(40)}"); throw e }
+                catch (e: RuntimeException) { if (e.message?.contains("interrupted") != true && !Thread.currentThread().isInterrupted && !cancelled) dbgNotes.add("${q.take(10)} -> ${e.message?.take(40)}"); throw e }
             if (body == null) { dbgNotes.add("${q.take(10)} -> API 400/404"); return emptyList() }
             val items = JSONObject(body).getJSONArray("items")
             val out = ArrayList<Pair<Double, JSONObject>>()
@@ -143,7 +144,7 @@ class ApiClient(private val token: String) {
         val e0 = err
         if (found.isEmpty() && e0 != null) throw (e0 as? RuntimeException ?: RuntimeException(e0.message ?: Lang.t("e_api")))
         return found
-            .sortedWith(compareByDescending<Pair<Double, JSONObject>> { it.first }.thenByDescending { it.second.optInt("members") })
+            .sortedWith(compareByDescending<Pair<Double, JSONObject>> { it.first + (if (it.second.getString("name") == clan) 0.04 else if (it.second.getString("name").equals(clan, true)) 0.02 else 0.0) }.thenByDescending { it.second.optInt("members") })
             .take(limit).map { ClanRef(it.second.getString("tag"), it.second.getString("name"), it.first >= 0.85) }
     }
 
@@ -568,9 +569,37 @@ class ApiClient(private val token: String) {
      * Клан не прочитан или игрок без клана: сайт стартует сразу.
      * Круг заканчивается, когда есть победитель, оба пути закончились или наступил searchDeadline.
      */
+    /** Тег клана из неточных чтений строки клана: перебираем варианты (до 30) и проверяем, какой из них существует. */
+    private fun recoverClanTag(reads: List<String>): String? {
+        val cand = LinkedHashSet<String>()
+        for (r in reads) { for (v in TextUtil.tagVariants(r, 18)) { cand.add(v); if (cand.size >= 30) break }; if (cand.size >= 30) break }
+        if (cand.isEmpty()) return null
+        val cs = ExecutorCompletionService<String?>(pool)
+        val futs = cand.map { t -> cs.submit(Callable<String?> { if (cancelled) null else try { if (clanByTag(t) != null) t else null } catch (_: Exception) { null } }) }
+        var res: String? = null
+        for (k in cand.indices) { val r = try { cs.take().get() } catch (_: Exception) { null }; if (r != null) { res = r; break } }
+        for (f in futs) f.cancel(true)
+        dbgNotes.add("тег клана без #: проверено ${cand.size}, " + (res?.let { "найден $it" } ?: "не найден"))
+        return res
+    }
+
+    /** Лига: число на экране = кубки Path of Legends, они есть в профиле. Из кандидатов берём того, у кого оно совпало (если такой один). */
+    private fun pickByLeagueNumber(cands: List<Choice>, shown: Int): String? {
+        val top = cands.sortedByDescending { it.score }.distinctBy { it.tag }.take(8)
+        if (top.isEmpty()) return null
+        val futs = top.map { c -> orch.submit(Callable<Pair<String, Boolean?>> {
+            val d = try { lastDeck(c.tag) } catch (_: Exception) { null }
+            c.tag to (d?.let { numberFits(shown, it.optJSONObject("stats")) })
+        }) }
+        val ok = ArrayList<String>()
+        for (f in futs) { val r = try { f.get(3, TimeUnit.SECONDS) } catch (_: Exception) { null } ?: continue; if (r.second == true) ok.add(r.first) }
+        for (f in futs) f.cancel(true)
+        return if (ok.size == 1) ok[0] else null
+    }
+
     private fun round(nicks: List<String>, clansIn: List<String>, noClan: Boolean, clanTag: String?, searchDeadline: Long,
                       site: (List<String>, (List<SitePlayer>) -> Boolean) -> SiteOut?): Round {
-        val clans = TextUtil.cleanClans(clansIn)
+        val clans = TextUtil.cleanClans(clansIn).flatMap { c -> listOfNotNull(c, TextUtil.clanFix(c)) }.distinct()
         val diag = java.util.Collections.synchronizedList(ArrayList<String>())
         val choices = java.util.Collections.synchronizedList(ArrayList<Choice>())
         val clan0 = clans.firstOrNull() ?: ""
@@ -597,9 +626,11 @@ class ApiClient(private val token: String) {
                         if (hit.tag != null) { winner.compareAndSet(null, hit.tag); alts.addAll(hit.alts) } else choices.addAll(hit.choices)
                     } else diag.add(Lang.t("d_tag", clanTag, 0))
                 }
+                var anyClans = clanTag != null
                 if (winner.get() == null) for (c in clans.take(3)) {
                     var hit = scanClans(nicks, clanCandidates(c))
                     diag.add(Lang.t("d_clan", c.take(14), hit.clans, hit.members))
+                    if (hit.clans > 0) anyClans = true
                     // Число от 1000 уверенно выбирает игрока, но в первых 15 кланах его нет: у названия много однофамильцев, смотрим следующие (до 40)
                     if (hit.tag == null && mode == "trophies" && (shownNum ?: 0) >= 1000 && !cancelled) {
                         val moreClans = clanCandidates(c, 40).drop(15)
@@ -611,6 +642,16 @@ class ApiClient(private val token: String) {
                     }
                     if (hit.tag != null) { winner.compareAndSet(null, hit.tag); alts.addAll(hit.alts); break }
                     choices.addAll(hit.choices)
+                }
+                // По названию ни одного клана: возможно, в строке клана тег без «#» (корейская подпись «클랜 #Q2P0QCYJ» и т. п.)
+                if (winner.get() == null && !anyClans && !cancelled) {
+                    val rt = recoverClanTag(clansIn)
+                    val ref = rt?.let { clanByTag(it) }
+                    if (ref != null) {
+                        val hit = scanClans(nicks, listOf(ref))
+                        diag.add(Lang.t("d_tag", ref.tag.removePrefix("#"), hit.members))
+                        if (hit.tag != null) { winner.compareAndSet(null, hit.tag); alts.addAll(hit.alts) } else choices.addAll(hit.choices)
+                    }
                 }
             } catch (e: Exception) {
                 if (e !is InterruptedException) {
@@ -624,19 +665,18 @@ class ApiClient(private val token: String) {
             }
         })
 
-        // Путь 2: сайт. Если клан прочитан, ждём его до 3 с: нашёл игрока, и сайт не нужен
-        // Сайт royaleapi.com блокирует частые запросы (Cloudflare 1015), поэтому ходим на него только когда клана нет:
-        // если клан известен, игрока ищет API по составу клана
-        val siteF: Future<*>? = if (qs.isEmpty() || haveClan) null else orch.submit(Runnable {
+        // Путь 2: сайт. Если клан известен, сайт только запасной путь: ждём клан (до 6 с), и если API игрока там не нашёл, идём на сайт.
+        // Сайт royaleapi.com блокирует частые запросы (Cloudflare 1015), поэтому за один поиск страница грузится не больше двух раз.
+        val siteF: Future<*>? = if (qs.isEmpty()) null else orch.submit(Runnable {
             try {
-                if (haveClan) clanDone.await(3, TimeUnit.SECONDS)
-                if (winner.get() != null) return@Runnable
+                if (haveClan) clanDone.await(6, TimeUnit.SECONDS)
+                if (winner.get() != null || cancelled) return@Runnable
                 val out = site(qs) { ps -> strictTag(ps, nicks, clan0, noClan) != null }
                 if (winner.get() != null) return@Runnable
                 if (out == null || out.cf) {
                     val isCf = out != null && out.cf
                     cfFlag.set(isCf)
-                    siteFail.set(true)
+                    if (!haveClan) siteFail.set(true)   // при известном клане сайт запасной: его сбой не повод повторять поиск снова и снова
                     diag.add(Lang.t(if (isCf) "d_cf" else "d_nosite"))
                     // Путь 3 (запасной): ник среди топа Path of Legends
                     val t = nicks.firstOrNull()?.let { findTagByNick(it) }
@@ -720,6 +760,9 @@ class ApiClient(private val token: String) {
                 }
             }
         }
+        if (tag == null && shown != null && mode == "league" && found.isNotEmpty()) {
+            pickByLeagueNumber(found, shown)?.let { tag = it; dbgNotes.add("Лига: игрок выбран по числу $shown (кубки Path of Legends)") }
+        }
         var deck = tag?.let { lastDeck(it) }
         // У найденного игрока пустая история боёв: вероятно, это тёзка из соседнего клана. Пробуем следующих по сходству.
         if (deck == null && tag != null) for (a in alts) {
@@ -750,7 +793,17 @@ class ApiClient(private val token: String) {
                 else { numNote = Lang.t("d_numbad", shown); found = listOf(Choice(pname, deck.optString("clan"), tag ?: "", nameSim)); deck = null; tag = null }
             } else verified = ok == true
         }
-        if (deck != null && tag != null && ckey.isNotEmpty() && (shown == null || verified)) {
+        var nsim = 1.0
+        if (deck != null) {
+            val pn = deck.optString("player")
+            nsim = (if (used.isNotEmpty()) used else nicks).maxOfOrNull { TextUtil.nickSim(pn, it) } ?: 0.0
+            dbgNotes.add("сходство ника с найденным «$pn»: " + String.format(java.util.Locale.US, "%.2f", nsim) + if (verified) ", число подтвердило" else "")
+            // Слабое сходство без подтверждения числом: это вероятнее тёзка из того же клана, показываем список «Кто это?»
+            if (!verified && nsim < TextUtil.threshold(nicks.firstOrNull() ?: "", 0.45)) {
+                found = listOf(Choice(pn, deck.optString("clan"), tag ?: "", nsim)); deck = null; tag = null
+            }
+        }
+        if (deck != null && tag != null && ckey.isNotEmpty() && (shown == null || verified) && (verified || nsim >= 0.6)) {
             if (tagCache.size > 200) tagCache.clear()
             tagCache[ckey] = tag
         }

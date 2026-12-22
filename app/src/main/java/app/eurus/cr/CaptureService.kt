@@ -160,7 +160,7 @@ class CaptureService : Service() {
                 .put("msg", Lang.t("hint_first"))) }, 1500)
         }
         // модели скачиваются кнопкой в главном меню (Models.kt); здесь только загружаем их заранее, чтобы первый поиск не ждал запуска
-        Thread { try { ocr.warm() } catch (_: Throwable) {} }.start()
+        Thread { try { ocr.warm() } catch (_: Throwable) {}; try { ocr.warmMore() } catch (_: Throwable) {} }.start()
         Thread { try { IconCache.prefetchIfDue(this, { api?.cardIconUrls() ?: emptyList() }, { destroyed }) } catch (_: Throwable) {} }
             .apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start() // иконки всех карт, раз в неделю и только не на мобильном трафике
         } catch (e: Throwable) {
@@ -931,7 +931,7 @@ class CaptureService : Service() {
                         val t1 = System.currentTimeMillis()
                         val sd = t1 + 7_000L
                         searchDeadline = sd
-                        noClanSearch = c.clans.isEmpty() && c.clanTag == null
+                        noClanSearch = true
                         val out = try {
                             freshApi().also { runApi = it }.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null, c.shown) { q, ok -> siteSearch(q, ok) }
                         } catch (e: Exception) {
@@ -1036,7 +1036,7 @@ class CaptureService : Service() {
                 val tc0 = System.currentTimeMillis()
                 // ник уверенный: клан ждём недолго, иначе поиск стартует без него (тогда сайт пойдёт сразу)
                 var clanLate = false
-                val clanR = try { clanF?.get(if (nickR.sure) 2_500L else 6_000L, TimeUnit.MILLISECONDS) } catch (_: Exception) { clanLate = true; clanF?.cancel(true); null }
+                val clanR = try { clanF?.get(if (nickR.sure) 4_500L else 6_000L, TimeUnit.MILLISECONDS) } catch (_: Exception) { clanLate = true; clanF?.cancel(true); null }
                 tm.append(", clanwait ${System.currentTimeMillis() - tc0}; ")
                 if (numF != null) {
                     val tu0 = System.currentTimeMillis()
@@ -1067,7 +1067,7 @@ class CaptureService : Service() {
             // Цифра могла потеряться на кадре («809» вместо «8092»): если число короче 4 цифр или не прочитано, читаем ещё раз по свежему кадру
             // и берём более длинное
             val n1 = shownNum
-            if (needNum && (n1 == null || (n1 < 1000 && curMode() == "trophies"))) {
+            if (needNum && curMode() == "trophies" && (n1 == null || n1 < 1000)) {   // в Лиге второй кадр ради числа не снимаем
                 val tu1 = System.currentTimeMillis()
                 val fr2 = try { grabStrips(true) } catch (_: Throwable) { null }
                 if (fr2 != null) {
@@ -1095,9 +1095,9 @@ class CaptureService : Service() {
             val t1 = System.currentTimeMillis()
             // Потолок поиска. Если ник прочитан быстрым способом (только латиница), полное перечитывание
             // всеми распознавателями идёт параллельно поиску и подключается, только если игрок не найден.
-            val sd = maxOf(t0 + SEARCH_BUDGET_MS, System.currentTimeMillis() + 4_000L)
+            val sd = maxOf(t0 + SEARCH_BUDGET_MS, System.currentTimeMillis() + (if (clans.isNotEmpty() || clanTag != null) 7_000L else 4_000L))   // с известным кланом сайт идёт после клана, ему нужно время
             searchDeadline = sd
-            noClanSearch = clans.isEmpty() && clanTag == null
+            noClanSearch = true   // сайт теперь полноценный запасной путь и при известном клане: ждём его как без клана
             lastCtx = RetryCtx(nicks, clans, noClan, clanTag, shownNum)
             lastNum = shownNum
             val nicksNow = nicks

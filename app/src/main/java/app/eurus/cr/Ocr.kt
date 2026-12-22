@@ -287,6 +287,12 @@ class Ocr(private val dir: File) {
         return intArrayOf(l, rr, bt - t + 1)
     }
 
+    /** Сколько в строке иероглифов, каны и хангыля. Один знак рядом с латиницей почти всегда мусор («1Aed西»). */
+    private fun cjkLen(s: String): Int = s.codePoints().filter { cp ->
+        val sc = Character.UnicodeScript.of(cp)
+        sc == Character.UnicodeScript.HAN || sc == Character.UnicodeScript.HIRAGANA || sc == Character.UnicodeScript.KATAKANA || sc == Character.UnicodeScript.HANGUL
+    }.count().toInt()
+
     private fun isBlankStrip(strip: Bitmap): Boolean {
         val w = strip.width; val h = strip.height
         if (w < 16 || h < 12) return false
@@ -313,7 +319,9 @@ class Ocr(private val dir: File) {
         // Кириллица или арабский вместе с латиницей («Евгений_Pro»): латинский распознаватель рисует вместо них «похожие»
         // латинские буквы, и результат выглядит чисто латинским и уверенным. Paddle читает все эти алфавиты сразу, поэтому
         // для ника запускаем его параллельно с ML Kit (на скорость почти не влияет) и сверяем результаты.
-        val padF = if (nickLine && paddle.ready()) extraPool.submit(java.util.concurrent.Callable<Pair<String, Int>?> { try { paddle.read(strip, true) } catch (_: Throwable) { null } }) else null
+        // Paddle читает копию полоски: если он не успеет, полоску можно спокойно освобождать, не дожидаясь его.
+        val padCopy = if (nickLine && paddle.ready()) try { strip.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null } else null
+        val padF = padCopy?.let { pc -> extraPool.submit(java.util.concurrent.Callable<Pair<String, Int>?> { try { paddle.read(pc, true) } catch (_: Throwable) { null } finally { try { pc.recycle() } catch (_: Throwable) {} } }) }
         val latTask = latin.process(img)
         val maskBmp = colorMask(strip, nickLine)
         val maskTask = latin.process(InputImage.fromBitmap(maskBmp, 0))
@@ -357,8 +365,18 @@ class Ocr(private val dir: File) {
             trDone = true
         }
         val te = trEarly
-        val pd = padF?.let { try { it.get(1_500L, TimeUnit.MILLISECONDS) } catch (_: Exception) { null } }
+        val tPad0 = el()
+        val pd = padF?.let { try { it.get(700L, TimeUnit.MILLISECONDS) } catch (_: Exception) { null } }
+        val padWait = el() - tPad0
         val padScript = pd != null && pd.second >= 80 && TextUtil.hasCyrArab(pd.first) && TextUtil.plausible(pd.first)
+        // Paddle уверенно (от 90) прочитал кириллицу/арабский: дальше распознаватели не нужны («Костян» читался 3,5 с вместо ~1 с)
+        if (padScript && pd != null && pd.second >= 90 && nickLine && !full) {
+            big.recycle()
+            val pc = ArrayList<String>(); pc.add(pd.first)
+            for (x in listOf(lat, maskT)) if (x.isNotBlank() && TextUtil.isCleanLatin(x) && TextUtil.plausible(x)) pc.add(x)
+            return Result(finish(pc, true, 5), listOf(lat, maskT, pd.first).filter { it.isNotBlank() }, sure = true, fast = true,
+                dbg = "lat=[$lat] mask=[$maskT] pad=[${pd.first}]/${pd.second} pad-fast padwait${padWait}ms ⏱${el()}ms")
+        }
         val shortAgree = !nickLine && te != null && te.second >= 90 && TextUtil.core(te.first).length >= 2 && TextUtil.sim(lat, te.first) >= 0.9
         val latSure = latOk && ((TextUtil.core(lat).length >= 3 && (maskFirst.isBlank() || agree)) || shortAgree) && !partialLat && !padScript
         // Подозрение «латиница прочитала не всё», а кириллицы/арабского нет: достаточно быстрых ML Kit (иероглифы), Tesseract и Paddle не нужны
@@ -368,7 +386,7 @@ class Ocr(private val dir: File) {
         // («PyccKne» вместо «Русские»). Если чисто кириллический результат Tesseract похож на латинский по скелету букв,
         // латиница была ошибкой: кириллический вариант идёт первым, латинский вторым (по обоим ищем клан).
         val cyrWins = latSure && te != null && te.second >= 55 && TextUtil.pureCyr(te.first) && TextUtil.sim(lat, te.first) >= 0.6
-        val dbgHead = "lat=[$lat] mask=[$maskT]" + (if (partialLat) " partial" else "") + (if (padScript && pd != null) " pad=[${pd.first}]/${pd.second}" else "") + (if (te != null) " tess=[${te.first}]/${te.second}" else "")
+        val dbgHead = "lat=[$lat] mask=[$maskT]" + (if (partialLat) " partial" else "") + (if (padScript && pd != null) " pad=[${pd.first}]/${pd.second}" else "") + (if (padF != null) " padwait${padWait}ms" else "") + (if (te != null) " tess=[${te.first}]/${te.second}" else "")
 
         if (latSure && !full) {
             big.recycle()
@@ -376,7 +394,7 @@ class Ocr(private val dir: File) {
             // Строка клана: уверенное чтение Tesseract/Paddle с кириллицей или арабским берём всегда, даже если латинское чтение на него
             // не похоже (латиница выдаёт кириллицу за «похожие» латинские буквы). Чисто кириллическое идёт первым, смешанное после латиницы.
             val teCyr = !nickLine && te != null && te.second >= 60 && TextUtil.hasCyrArab(te.first)
-            val teLatSure = !nickLine && te != null && te.second >= 90 && TextUtil.isCleanLatin(te.first) && TextUtil.plausible(te.first)
+            val teLatSure = !nickLine && te != null && te.second >= 85 && TextUtil.isCleanLatin(te.first) && TextUtil.plausible(te.first)
             if (teLatSure && te != null) fastC.add(te.first)   // «team royal» (Tesseract 97) вместо «Geam royal» (ML Kit)
             if (cyrWins && te != null) fastC.add(te.first)
             else if (teCyr && te != null && TextUtil.pureCyr(te.first)) fastC.add(te.first)
@@ -412,7 +430,7 @@ class Ocr(private val dir: File) {
         if (latOk) ordered.add(lat)
         if (maskOk) ordered.add(maskT)
         // чтение Paddle (латиница тоже): надёжнее запасных распознавателей, но после чистого результата ML Kit
-        if (tr != null && tr.second >= 60 && TextUtil.isCleanLatin(tr.first) && TextUtil.plausible(tr.first)) { if (!nickLine && tr.second >= 90) ordered.add(0, tr.first) else ordered.add(tr.first) }
+        if (tr != null && tr.second >= 60 && TextUtil.isCleanLatin(tr.first) && TextUtil.plausible(tr.first)) { if (!nickLine && tr.second >= 85) ordered.add(0, tr.first) else ordered.add(tr.first) }
         for (x in extra) if (TextUtil.isCleanLatin(x) && TextUtil.plausible(x)) ordered.add(x)
         // 3) азиатские алфавиты (заметная доля букв, без смеси разных алфавитов)
         // японский (есть кана) надёжнее корейского: корейский распознаватель на японском тексте выдаёт хангыль вперемешку с латиницей («b-FO에03습5»)
@@ -424,7 +442,10 @@ class Ocr(private val dir: File) {
         if (koClean) ordered.add(koT)
         if (zhHan) ordered.add(zhT)
         // латиница прочитала только часть ника: полное чтение (иероглифы + латиница) важнее обрезка, ставим его первым
-        if (partialLat) ordered.addAll(0, listOfNotNull(if (jaKana) jaT else null, if (zhHan) zhT else null, if (koClean) koT else null))
+        val cjkReal = (jaKana && cjkLen(jaT) >= 2) || (zhHan && cjkLen(zhT) >= 2) || (koClean && cjkLen(koT) >= 2)
+        if (partialLat) ordered.addAll(0, listOfNotNull(if (jaKana && cjkLen(jaT) >= 2) jaT else null, if (zhHan && cjkLen(zhT) >= 2) zhT else null, if (koClean && cjkLen(koT) >= 2) koT else null))
+        // японский ник: «。イワンー» -> «イワン» (знаки по краям читаются как мусор), очищенный вариант идёт первым
+        if (jaKana) { val jt = jaT.trim('。', '、', 'ー', '・', '.', ' ', '·'); if (jt != jaT && cjkLen(jt) >= 2) ordered.add(0, jt) }
         if (TextUtil.hasDeva(dvT) && !TextUtil.mixedScripts(dvT)) ordered.add(dvT)
         // 4) нечистая латиница и всё остальное от Tesseract
         if (!latOk) ordered.add(lat)
@@ -478,6 +499,7 @@ class Ocr(private val dir: File) {
                 val tx = try { tessOnly(strip, retry || full, true) } catch (_: Throwable) { null }
                 if (tx != null && tx.second >= 50 && TextUtil.hasThaiHebGreek(tx.first) && (bx == null || tx.second > bx.second)) bx = tx
             }
+            if (bx != null && bx.second < 70 && (TextUtil.core(lat).length >= 4 || TextUtil.core(maskT).length >= 4)) bx = null   // «היו (62)» вместо «(C2)BLACK»
             if (bx != null) { xt = bx.first; ordered.add(0, bx.first); extraSure = bx.second >= 70 }
         }
         // Арабский: Tesseract читает его слабо на стилизованном шрифте, модель Paddle даёт второе чтение; в поиск идут оба
@@ -488,7 +510,8 @@ class Ocr(private val dir: File) {
         }
         // Корейский: модель Paddle как второе чтение к ML Kit
         xr.firstOrNull { it.kind == 3 && it.conf >= 55 && TextUtil.hasHangul(it.text) }?.let { pk ->
-            if (koClean) ordered.add(pk.text) else ordered.add(0, pk.text)
+            if (koClean && pk.conf < 85) ordered.add(pk.text) else ordered.add(0, pk.text)
+            if (pk.conf >= 85 && pk.text.length >= 4) ordered.add(1, pk.text.dropLast(1))   // лишний слог в конце («해율이따깔이스» -> «해율이따깔이»)
             if (pk.conf >= 80) extraSure = true
             xt3 = pk.text
         }
@@ -499,6 +522,11 @@ class Ocr(private val dir: File) {
             xt4 = pz.text
         }
 
+        if (nickLine && ordered.size > 1 && TextUtil.isCleanLatin(ordered[0])) {
+            val firstLen = TextUtil.core(ordered[0]).length
+            val better = ordered.drop(1).firstOrNull { x -> TextUtil.isCleanLatin(x) && TextUtil.plausible(x) && TextUtil.core(x).length >= firstLen + 3 && TextUtil.sim(ordered[0], x) < 0.6 }
+            if (better != null) { ordered.remove(better); ordered.add(0, better) }
+        }
         val seen = HashSet<String>()
         val unique = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }
         // непохожее на ник (сплошные знаки) уходит в конец списка
@@ -509,9 +537,9 @@ class Ocr(private val dir: File) {
             // всё, что вернули дополнительные модели (вид:уверенность:текст), и время этапов: ML Kit, до моделей, модели, всего
             (if (xr.isNotEmpty()) " x=[" + xr.joinToString(",") { "${it.kind}:${it.conf}:${it.text}" } + "]" else "") +
             " ⏱ml$tMl pre$tX0 x${tX1 - tX0} all${el()}ms"
-        return Result(cands, raw, tessSure || latSure || extraSure || (partialLat && (jaKana || zhHan || koClean)) ||
+        return Result(cands, raw, tessSure || latSure || extraSure || (partialLat && cjkReal) ||
             // тревога partial оказалась ложной (иероглифов нет, латиница чистая): ник уверенный, второй кадр не нужен
-            (partialOnly && !(jaKana || zhHan || koClean) && latOk && TextUtil.core(lat).length >= 3 && (maskFirst.isBlank() || agree)), dbg = dbg)
+            (partialOnly && !cjkReal && latOk && TextUtil.core(lat).length >= 3 && (maskFirst.isBlank() || agree)), dbg = dbg)
     }
 
     /** Убирает повторы; для ника добавляет варианты без мусора по краям (значок, рамка) после основных. */
@@ -531,6 +559,15 @@ class Ocr(private val dir: File) {
             try { Tasks.await(latin.process(InputImage.fromBitmap(b, 0)), 10, TimeUnit.SECONDS) } catch (_: Throwable) {}
             if (paddle.ready()) try { paddle.read(b, true) } catch (_: Throwable) {}
             if (tessDataReady()) try { tessOnly(b, false) } catch (_: Throwable) {}
+        } finally { b.recycle() }
+    }
+
+    /** Прогрев корейской и арабской моделей Paddle (первое чтение редким алфавитом тратило ~3 с на загрузку модели). Китайская тяжёлая, её не греем. */
+    fun warmMore() {
+        val b = Bitmap.createBitmap(160, 48, Bitmap.Config.ARGB_8888)
+        try {
+            b.eraseColor(Color.WHITE)
+            for (m in listOf(paddleKo, paddleAr)) if (m.ready()) try { m.read(b, true) } catch (_: Throwable) {}
         } finally { b.recycle() }
     }
 

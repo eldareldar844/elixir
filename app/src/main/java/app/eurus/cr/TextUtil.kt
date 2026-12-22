@@ -346,7 +346,7 @@ object TextUtil {
             if (k.length < 3) continue
             if (k.length >= 6 && k.count { it.isDigit() } * 100 > k.length * 45) continue
             if (!plausible(c)) continue
-            if (out.any { sim(it, c) >= 0.8 }) continue
+            if (out.any { sim(it, c) >= 0.96 }) continue   // варианты чтения («German» и «Cerman») оставляем оба: по каждому ищем клан
             out.add(c)
         }
         return out
@@ -367,6 +367,48 @@ object TextUtil {
     const val TAG_ALPHA = "0289PYLQGRJCUV"
 
     /** Тег клана из строки клана без «#», исправляя похожие символы (O→0, B→8). null, если тега нет. */
+    /** Исправление типичных ошибок чтения названия клана: «AlIStar» -> «AllStar» (большая I между строчными), «Gu0 Clan» -> «Guo Clan». */
+    fun clanFix(c: String): String? {
+        val sb = StringBuilder(); var changed = false
+        for (i in c.indices) {
+            val ch = c[i]
+            val prevL = i > 0 && c[i - 1].isLetter(); val nextL = i < c.length - 1 && c[i + 1].isLetter()
+            if (ch == 'I' && prevL && nextL && c[i - 1].isLowerCase()) { sb.append('l'); changed = true }
+            else if (ch == '0' && prevL && nextL) { sb.append('o'); changed = true }
+            else sb.append(ch)
+        }
+        return if (changed) sb.toString() else null
+    }
+
+    /**
+     * Варианты тега клана из неточного чтения строки клана без «#» и слова «Клан» («HO2POQCYJ» = «#Q2P0QCYJ»).
+     * Тег состоит только из 0289PYLQGRJCUV, поэтому O/0/D -> 0 или Q, V -> V/U/Y и т. д.; лишние знаки по краям отбрасываем окнами длины 8 и 9.
+     */
+    fun tagVariants(raw: String, limit: Int = 24): List<String> {
+        val s = raw.filter { it.isLetterOrDigit() }.uppercase()
+        if (s.length < 8) return emptyList()
+        fun opts(c: Char): List<Char> = when (c) {
+            'O', '0', 'D' -> listOf('0', 'Q'); 'Q' -> listOf('Q', '0')
+            'V' -> listOf('V', 'U', 'Y'); 'U' -> listOf('U', 'V'); 'Y' -> listOf('Y', 'V')
+            'B' -> listOf('8'); 'Z' -> listOf('2'); 'I', '1', 'L' -> listOf('L')
+            else -> listOf(c)
+        }
+        val out = LinkedHashSet<String>()
+        for (len in intArrayOf(8, 9)) for (st in 0..(s.length - len)) {
+            var acc = listOf("")
+            var ok = true
+            for (ch in s.substring(st, st + len)) {
+                val o = opts(ch).filter { it in TAG_ALPHA }
+                if (o.isEmpty()) { ok = false; break }
+                acc = acc.flatMap { p -> o.map { p + it } }
+                if (acc.size > 64) acc = acc.take(64)
+            }
+            if (ok) out.addAll(acc)
+            if (out.size >= limit) break
+        }
+        return out.take(limit)
+    }
+
     fun extractClanTag(texts: List<String>): String? {
         val re = Regex("#\\s*([A-Za-z0-9]{5,11})")
         for (t in texts) {
