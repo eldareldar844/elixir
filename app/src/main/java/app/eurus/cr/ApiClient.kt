@@ -761,7 +761,8 @@ class ApiClient(private val token: String) {
             }
         }
         if (tag == null && shown != null && mode == "league" && found.isNotEmpty()) {
-            pickByLeagueNumber(found, shown)?.let { tag = it; dbgNotes.add("Лига: игрок выбран по числу $shown (кубки Path of Legends)") }
+            val lg = pickByLeagueNumber(found, shown)   // без лямбды: tag нельзя менять внутри замыкания, иначе проверки tag != null ниже перестают работать
+            if (lg != null) { tag = lg; dbgNotes.add("Лига: игрок выбран по числу $shown (кубки Path of Legends)") }
         }
         var deck = tag?.let { lastDeck(it) }
         // У найденного игрока пустая история боёв: вероятно, это тёзка из соседнего клана. Пробуем следующих по сходству.
