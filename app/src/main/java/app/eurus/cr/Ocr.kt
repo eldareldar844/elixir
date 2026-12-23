@@ -368,6 +368,19 @@ class Ocr(private val dir: File) {
         val tPad0 = el()
         val pd = padF?.let { try { it.get(700L, TimeUnit.MILLISECONDS) } catch (_: Exception) { null } }
         val padWait = el() - tPad0
+        // Букв на полоске заметно больше, чем прочитано («KIS｜蒸❤律师» читался как «KIS»): дочитываем хвост китайской моделью Paddle
+        if (nickLine && span != null && paddleZh.ready()) {
+            val seenLen = maxOf(TextUtil.core(lat).length, TextUtil.core(pd?.first ?: "").length)
+            if (seenLen >= 2 && (span[1] - span[0]) > span[2] * (seenLen * 1.2f + 3f)) {
+                val z = try { paddleZh.read(strip, true) } catch (_: Throwable) { null }
+                if (z != null && z.second >= 60 && cjkLen(z.first) >= 2) {
+                    big.recycle()
+                    val tc = listOf(z.first, pd?.first ?: "", lat).filter { it.isNotBlank() && TextUtil.plausible(it) }
+                    return Result(finish(tc, true, 5), tc, sure = true, fast = false,
+                        dbg = "lat=[$lat] mask=[$maskT] pad=[${pd?.first}]/${pd?.second} tail zhp=[${z.first}]/${z.second} ⏱${el()}ms")
+                }
+            }
+        }
         val padScript = pd != null && pd.second >= 80 && TextUtil.hasCyrArab(pd.first) && TextUtil.plausible(pd.first)
         // Paddle уверенно (от 90) прочитал кириллицу/арабский: дальше распознаватели не нужны («Костян» читался 3,5 с вместо ~1 с)
         if (padScript && pd != null && pd.second >= 90 && nickLine && !full) {
@@ -495,7 +508,7 @@ class Ocr(private val dir: File) {
         if (chineseNeeded && paddleZh.ready()) jobs.add(job(4, paddleZh))
         val tX0 = el()
         val xr: List<XR> = if (jobs.isEmpty()) emptyList()
-            else try { extraPool.invokeAll(jobs, if (el() > 2_500L) 1_200L else 3_000L, TimeUnit.MILLISECONDS).mapNotNull { f -> try { f.get() } catch (_: Throwable) { null } } } catch (_: Throwable) { emptyList() }
+            else try { extraPool.invokeAll(jobs, 3, TimeUnit.SECONDS).mapNotNull { f -> try { f.get() } catch (_: Throwable) { null } } } catch (_: Throwable) { emptyList() }
         val tX1 = el()
 
         if (indicNeeded) {

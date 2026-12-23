@@ -333,8 +333,14 @@ class MainActivity : Activity() {
         if (Models.allReady(modelDir)) col.addView(modelsCard)
 
         // проверка RoyaleApi (Cloudflare): только кнопка
-        col.addView(button(Lang.t("cf_btn"), true) { startActivity(Intent(this, CheckActivity::class.java)) }.also {
-            (it.layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
+        // второстепенная кнопка: ниже, тёмная, с жёлтой рамкой и без капса, чтобы не путать с «Запустить»
+        col.addView(button(Lang.t("cf_btn"), false) { startActivity(Intent(this, CheckActivity::class.java)) }.also {
+            val amber = Color.parseColor("#FFB84D")
+            it.text = "🛡  " + Lang.t("cf_btn")
+            it.letterSpacing = 0f; it.textSize = 13f; it.typeface = Typeface.DEFAULT
+            it.background = shape(Color.parseColor("#14213F"), 10, amber, 1)
+            it.setTextColor(amber)
+            (it.layoutParams as LinearLayout.LayoutParams).apply { topMargin = dp(12); height = dp(40) }
         })
 
         // кнопки
