@@ -12,7 +12,7 @@ object TextUtil {
     // OCR для латиницы читает кириллицу как «He B KnaHe», поэтому сравниваем скелеты.
     private val HOMO: Map<Int, Int> = (
         "а=a в=b г=r е=e ё=e к=k л=n м=m н=h о=o п=n р=p с=c т=t у=y х=x ь=b я=r ч=4 ш=w б=6 " +
-        "α=a ε=e ι=l κ=k ν=v ο=o ρ=p τ=t υ=u χ=x η=n ı=l 0=o 1=l i=l 5=s"
+        "α=a ε=e ι=l κ=k ν=v ο=o ρ=p τ=t υ=u χ=x η=n ı=l 0=o 1=l i=l 5=s 2=z"
         ).split(" ").associate { it[0].code to it[2].code }
 
     private fun cps(s: String): IntArray = s.codePoints().toArray()
@@ -175,6 +175,12 @@ object TextUtil {
      * лишние буквы, поэтому допускаем лишнюю букву с края прочитанного ника (с небольшим штрафом).
      */
     fun nickSim(apiName: String, read: String): Double {
+        // ник из одних знаков: сравниваем сами знаки, ( и <, ) и > считаем одинаковыми
+        if (core(apiName).isEmpty()) {
+            fun sym(s: String) = s.filterNot { it.isWhitespace() }.replace('<', '(').replace('>', ')')
+            val a = sym(apiName)
+            if (a.length >= 2 && a == sym(read)) return 1.0
+        }
         var best = maxOf(sim(apiName, read), wildSim(apiName, read) - 0.04)
         val a = cps(core(read))
         if (a.size >= 5) {
@@ -277,7 +283,7 @@ object TextUtil {
 
     // Символы, которые OCR путает; в запросах к сайту подставляем наиболее вероятную замену
     private val FLIP: Map<Char, Char> = mapOf(
-        '1' to 'l', 'l' to '1', 'I' to 'l', '0' to 'o', 'O' to 'o', 'o' to '0', '5' to 's', 'S' to '5', '8' to 'b', 'B' to '8', 'C' to 'G', 'G' to 'C'
+        '1' to 'l', 'l' to '1', 'I' to 'l', '0' to 'o', 'O' to 'o', 'o' to '0', '5' to 's', 'S' to '5', '8' to 'b', 'B' to '8', 'C' to 'G', 'G' to 'C', 'Z' to '2', 'z' to '2', '2' to 'z'
     )
     private val RISKY_SPLIT = Regex("[1lI|i0Oo5S8B\\s]+")
 

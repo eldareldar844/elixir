@@ -820,6 +820,7 @@ class ApiClient(private val token: String) {
                     if (numberFits(shown, d.optJSONObject("stats")) != false) { d2 = d; t2 = a; break }
                 }
                 if (d2 != null) { deck = d2; tag = t2; verified = true }
+                else if (nameSim >= 0.75 && shown >= 1000 && !wrongClan) { deck.put("numMiss", true) }   // ник почти совпал, а число нет (возможно, выбран не тот режим): колоду показываем с пометкой
                 else { numNote = Lang.t("d_numbad", shown); found = listOf(Choice(pname, deck.optString("clan"), tag ?: "", nameSim)); deck = null; tag = null }
             } else verified = ok == true
         }
@@ -829,7 +830,7 @@ class ApiClient(private val token: String) {
             nsim = (if (used.isNotEmpty()) used else nicks).maxOfOrNull { TextUtil.nickSim(pn, it) } ?: 0.0
             dbgNotes.add("сходство ника с найденным «$pn»: " + String.format(java.util.Locale.US, "%.2f", nsim) + if (verified) ", число подтвердило" else "")
             // Слабое сходство без подтверждения числом: это вероятнее тёзка из того же клана, показываем список «Кто это?»
-            if (!verified && nsim < TextUtil.threshold(nicks.firstOrNull() ?: "", if (shownNum == null) 0.65 else 0.45)) {
+            if (!verified && nsim < TextUtil.threshold(nicks.firstOrNull() ?: "", 0.45)) {
                 found = listOf(Choice(pn, deck.optString("clan"), tag ?: "", nsim)); deck = null; tag = null
             }
         }
