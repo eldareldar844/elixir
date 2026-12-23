@@ -59,6 +59,9 @@ private const val SITE_DOWN_MS = 3 * 60_000L   // страница не загр
 private const val DIRECT_OFF_MS = 10 * 60_000L  // Cloudflare не пропустил прямой запрос: столько идём только через окно
 private const val RL_PAUSE_MS = 15 * 60_000L   // после ошибки 1015 на сайт не ходим столько
 private const val SITE_GAP_RETRY_MS = 12_000L  // между повторами фонового поиска страницу сайта грузим не чаще
+private const val SITE_QUERIES_PER_SEARCH = 3   // новых запросов к сайту за один поиск
+private const val SITE_QUERIES_PER_MIN = 12     // и за минуту: иначе Cloudflare блокирует по частоте (1015)
+private const val SITE_CACHE_MS = 3 * 60_000L   // повторное нажатие на того же соперника сайт не дёргает
 private const val SITE_LOADS_PER_RUN = 2        // за один поиск страницу сайта грузим не больше раз (основной круг и круг с перечитанными вариантами ника)
 // Потолок поиска от нажатия кнопки: игрока ищем до 8,5 с (не меньше 4 с на сам поиск), колоду добираем ещё 2 с
 private const val SEARCH_BUDGET_MS = 8_500L
@@ -97,6 +100,20 @@ class CaptureService : Service() {
     @Volatile private var directOffUntil = 0L  // прямой запрос не прошёл: до этого времени только окно
     @Volatile private var directLoads = 0      // прямых поисков в текущем поиске
     @Volatile private var siteUa = ""          // user-agent скрытого окна (прямой запрос идёт с ним же)
+    @Volatile private var searchReq = 0        // новых запросов к сайту в текущем поиске
+    private val reqTimes = java.util.ArrayDeque<Long>()
+    private val pageCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+    private fun cached(q: String): String? = pageCache[q]?.takeIf { System.currentTimeMillis() - it.first < SITE_CACHE_MS }?.second
+    // какие из вариантов можно запрашивать: запомненные бесплатно, новые в пределах лимитов
+    private fun takeBudget(all: List<String>): List<String> = synchronized(reqTimes) {
+        val now = System.currentTimeMillis()
+        while (reqTimes.isNotEmpty() && now - reqTimes.peekFirst()!! > 60_000L) reqTimes.pollFirst()
+        all.filter { q ->
+            if (cached(q) != null) true
+            else if (searchReq < SITE_QUERIES_PER_SEARCH && reqTimes.size < SITE_QUERIES_PER_MIN) { searchReq++; reqTimes.addLast(now); true }
+            else false
+        }.take(SITE_QUERIES_PER_SEARCH)
+    }
     private val siteTrace = StringBuffer()     // что происходило с сайтом (для лога)
     private val netPool = Executors.newCachedThreadPool()
     private fun trace(s: String) { if (siteTrace.length < 20_000) siteTrace.append("  ").append(s).append('\n') }
@@ -636,6 +653,7 @@ class CaptureService : Service() {
 
     // Прямой запрос к поиску сайта с cookie и user-agent скрытого окна, без загрузки страницы. null: не вышло.
     private fun httpSearchPage(q: String): String? {
+        cached(q)?.let { trace("запомненный ответ"); return it }
         var con: java.net.HttpURLConnection? = null
         val t = System.currentTimeMillis()
         try {
@@ -650,6 +668,8 @@ class CaptureService : Service() {
             trace("прямой запрос: код $code, ${body.length} симв., ${System.currentTimeMillis() - t} мс")
             if (code == 429 || Regex("error 1015|you are being rate limited", RegexOption.IGNORE_CASE).containsMatchIn(body)) { rateLimitedNow(); return null }
             if (code != 200) { directOffUntil = System.currentTimeMillis() + DIRECT_OFF_MS; return null }
+            if (pageCache.size > 30) pageCache.clear()
+            pageCache[q] = System.currentTimeMillis() to body
             return body
         } catch (e: Exception) {
             trace("прямой запрос: ${e.javaClass.simpleName} за ${System.currentTimeMillis() - t} мс")
@@ -678,7 +698,7 @@ class CaptureService : Service() {
     private fun directSearch(queries: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
         val now = System.currentTimeMillis()
         if (now < directOffUntil || directLoads >= SITE_LOADS_PER_RUN || !hasClearance()) return null
-        if (directLoads == 0 && now - lastSiteMs < siteGapMs) return null
+        if (directLoads == 0 && cached(queries[0]) == null && now - lastSiteMs < siteGapMs) return null
         directLoads++
         return try {
             val js = assets.open("site.js").bufferedReader().readText()
@@ -710,11 +730,13 @@ class CaptureService : Service() {
     // Сайт royaleapi.com через скрытое окно. Первый запрос загружается страницей (так проходит защита сайта),
     // остальные запросы выполняются из этой же страницы одновременно (assets/site.js).
     // confident(игроки): как только в любом ответе есть уверенное совпадение, остальные ответы не ждём.
-    private fun siteSearch(queries: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
-        if (queries.isEmpty()) return null
+    private fun siteSearch(all: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
+        if (all.isEmpty()) return null
         if (System.currentTimeMillis() < cfSkipUntil) { cfHit = true; return null } // сайт просил проверку: не ждём впустую
         if (System.currentTimeMillis() >= searchDeadline) return null
         if (System.currentTimeMillis() < siteDownUntil) { siteWhy = "сайт недавно не загружался, пропущен"; trace(siteWhy); return null }
+        val queries = takeBudget(all)
+        if (queries.isEmpty()) { siteWhy = "лимит запросов к сайту, пауза до минуты"; trace(siteWhy); return null }
         directSearch(queries, confident)?.let { return it }
         val firstText = fetchSearchText(queries[0]) ?: return null
         val firstPlayers = ApiClient.parseSearchText(firstText)
@@ -1029,12 +1051,16 @@ class CaptureService : Service() {
                     val pause = when { tries == 0 -> 1_500L; tries < 3 -> 2_500L; tries < 6 -> 5_000L; else -> 10_000L }
                     try { Thread.sleep(pause) } catch (_: InterruptedException) { return@Runnable }
                     if (gen != retryGen || destroyed) return@Runnable
+                    if (System.currentTimeMillis() < rlUntil) {
+                        push(JSONObject().put("status", "hint").put("msg", Lang.t("rl_msg", rlMinutes())).put("retry", false))
+                        return@Runnable
+                    }
                     if (!busy.compareAndSet(false, true)) continue
                     try {
                         if (gen != retryGen) return@Runnable
                         tries++
                         cfHit = false; cfWait = false
-                        siteLoads = 0; directLoads = 0; siteGapMs = SITE_GAP_RETRY_MS; siteWhy = ""; siteTrace.setLength(0)   // повтор: страницу сайта не чаще, чем раз в SITE_GAP_RETRY_MS
+                        searchReq = 0; siteLoads = 0; directLoads = 0; siteGapMs = SITE_GAP_RETRY_MS; siteWhy = ""; siteTrace.setLength(0)   // повтор: страницу сайта не чаще, чем раз в SITE_GAP_RETRY_MS
                         val t1 = System.currentTimeMillis()
                         val sd = t1 + 7_000L
                         searchDeadline = sd
@@ -1099,7 +1125,7 @@ class CaptureService : Service() {
             push(JSONObject().put("status", "searching").put("nick", "…"))
             cfHit = false
             cfWait = false
-            siteLoads = 0; directLoads = 0; siteGapMs = 3_000L; siteWhy = ""; siteTrace.setLength(0)   // новый поиск по кнопке: пауза минимальная
+            searchReq = 0; siteLoads = 0; directLoads = 0; siteGapMs = 3_000L; siteWhy = ""; siteTrace.setLength(0)   // новый поиск по кнопке: пауза минимальная
             api?.drainNotes()                                   // заметки прошлых поисков в диагностике только путают
             captureOn()
             val t0 = System.currentTimeMillis()
@@ -1199,6 +1225,11 @@ class CaptureService : Service() {
             nicks.firstOrNull()?.let { n0 ->
                 Regex("^([A-Z]{2,3})[Il] (.+)$").find(n0)?.let { m -> nicks = listOf(n0, m.groupValues[1] + " | " + m.groupValues[2]) + nicks.drop(1) }
             }
+            nicks.firstOrNull()?.let { n0 ->
+                Regex("^(.*\\S )?([IiLl1TU|]{5,})$").find(n0)?.let { m ->
+                    if (m.groupValues[2].count { it in "Il1|i" } >= 3) nicks = listOf(n0, m.groupValues[1] + "1".repeat(m.groupValues[2].length)) + nicks.drop(1)
+                }
+            }
             // в строке клана тег вместо названия («Клан: #8ROJOVPL»): ищем клан прямо по тегу
             val clanTag = if (noClan) null else TextUtil.extractClanTag(clanRaw)
             val clans = if (noClan || clanTag != null) emptyList() else clanTexts
@@ -1257,7 +1288,7 @@ class CaptureService : Service() {
                 cfHit -> {
                     if (System.currentTimeMillis() < rlUntil) push(JSONObject().put("status", "hint").put("msg", Lang.t("rl_msg", rlMinutes())).put("retry", false))
                     else push(JSONObject().put("status", "hint").put("msg", Lang.t("cf_need", nicks[0])).put("retry", true))
-                    lastCtx?.let { startRetry(it) }
+                    if (System.currentTimeMillis() >= rlUntil) lastCtx?.let { startRetry(it) }
                 }
                 else -> {
                     val again = (out.incomplete || out.cf) && !out.noBattles   // повтор имеет смысл, только если поиск не был завершён

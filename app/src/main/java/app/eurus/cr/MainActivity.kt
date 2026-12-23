@@ -1,7 +1,6 @@
 package app.eurus.cr
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -27,7 +26,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
-import android.webkit.CookieManager
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -51,8 +49,6 @@ class MainActivity : Activity() {
     private lateinit var updText: TextView
     private lateinit var subCard: LinearLayout
     private lateinit var subStatus: TextView
-    private lateinit var areaStatus: TextView
-    private lateinit var cfStatus: TextView
     private var shownMode = "trophies"   // режим, с которым нарисован экран: если в оверлее его сменили, экран перерисуем
     private lateinit var modelStatus: TextView
     private lateinit var modelBar: ProgressBar
@@ -140,7 +136,6 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(10) }
         }
         c.addView(modelBar)
-        c.addView(note(Lang.t("m_note")))
         modelBtn = button(Lang.t("m_btn"), true) {
             if (Models.running) Models.stop()
             else {
@@ -194,6 +189,7 @@ class MainActivity : Activity() {
     // ---------- экран ----------
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        prefs.edit().putBoolean("save_power", true).putBoolean("vibrate", true).remove("o_theme").remove("o_color").apply()
         window.statusBarColor = Color.parseColor("#050A1F")
         window.navigationBarColor = Color.parseColor("#0A1A3F")
 
@@ -271,7 +267,6 @@ class MainActivity : Activity() {
             })
         }
         modeCard.addView(modeRow)
-        modeCard.addView(note(Lang.t("mode_note")))
         col.addView(modeCard)
 
         // обновление
@@ -337,29 +332,16 @@ class MainActivity : Activity() {
         col.addView(tokCard)
         if (Models.allReady(modelDir)) col.addView(modelsCard)
 
-        // проверка RoyaleApi (Cloudflare)
-        val cfCard = card()
-        cfCard.addView(heading(Lang.t("cf_title")))
-        cfStatus = TextView(this).apply { textSize = 13.5f; setPadding(0, dp(5), 0, 0) }
-        cfCard.addView(cfStatus)
-        cfCard.addView(note(Lang.t("cf_note")))
-        cfCard.addView(button(Lang.t("cf_btn"), true) { startActivity(Intent(this, CheckActivity::class.java)) })
-        col.addView(cfCard)
-
-        // область ника
-        val areaCard = card()
-        areaCard.addView(heading(Lang.t("area_title")))
-        areaStatus = TextView(this).apply { textSize = 13.5f; setPadding(0, dp(5), 0, 0) }
-        areaCard.addView(areaStatus)
-        areaCard.addView(note(Lang.t("area_note")))
-        col.addView(areaCard)
+        // проверка RoyaleApi (Cloudflare): только кнопка
+        col.addView(button(Lang.t("cf_btn"), true) { startActivity(Intent(this, CheckActivity::class.java)) }.also {
+            (it.layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
+        })
 
         // кнопки
         col.addView(button(Lang.t("btn_start"), true) { start() }.also {
             (it.layoutParams as LinearLayout.LayoutParams).topMargin = dp(18)
         })
         col.addView(button(Lang.t("btn_stop"), false) { stopService(Intent(this, CaptureService::class.java)) })
-        col.addView(button(Lang.t("btn_help"), false) { showHelp() })
 
         // сообщение об ошибке, если приложение падало
         val crash = java.io.File(filesDir, "crash.txt")
@@ -374,10 +356,9 @@ class MainActivity : Activity() {
             col.addView(cc)
         }
 
-        // окно оверлея: прозрачность, размер, тема, цвет (применяется сразу, служба слушает настройки)
+        // окно оверлея: прозрачность и размер (применяется сразу, служба слушает настройки)
         val ovCard = card()
         ovCard.addView(heading(Lang.t("ov_title")))
-        ovCard.addView(note(Lang.t("ov_note")))
         fun slider(labelKey: String, key: String, lo: Int, hi: Int, def: Int) {
             val cur = prefs.getInt(key, def).coerceIn(lo, hi)
             val lbl = TextView(this).apply {
@@ -398,44 +379,6 @@ class MainActivity : Activity() {
         }
         slider("ov_alpha", "o_alpha", 40, 100, 100)
         slider("ov_size", "o_scale", 70, 140, 100)
-        ovCard.addView(TextView(this).apply {
-            text = Lang.t("ov_theme"); setTextColor(Color.parseColor("#B8C7E6")); textSize = 13f; setPadding(0, dp(12), 0, dp(4))
-        })
-        val curTheme = prefs.getString("o_theme", "dark")
-        ovCard.addView(button(Lang.t("ov_dark"), curTheme != "light") { prefs.edit().putString("o_theme", "dark").apply(); recreate() })
-        ovCard.addView(button(Lang.t("ov_light"), curTheme == "light") { prefs.edit().putString("o_theme", "light").apply(); recreate() })
-        ovCard.addView(TextView(this).apply {
-            text = Lang.t("ov_color"); setTextColor(Color.parseColor("#B8C7E6")); textSize = 13f; setPadding(0, dp(12), 0, dp(6))
-        })
-        val curColor = (prefs.getString("o_color", "#00F0FF") ?: "#00F0FF").uppercase()
-        val swRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (hex in listOf("#00F0FF", "#3B82F6", "#A855F7", "#EC4899", "#EF4444", "#F59E0B", "#FACC15", "#22C55E")) {
-            swRow.addView(View(this).apply {
-                val sel = hex == curColor
-                background = shape(Color.parseColor(hex), 20, if (sel) Color.WHITE else Color.TRANSPARENT, 3)
-                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply { rightMargin = dp(5) }
-                setOnClickListener { prefs.edit().putString("o_color", hex).apply(); recreate() }
-            })
-        }
-        ovCard.addView(swRow)
-        // экономия батареи (снимать экран только во время поиска) и вибрация при найденной колоде
-        fun toggle(key: String, def: Boolean, onKey: String, offKey: String) {
-            val b = button(Lang.t(if (prefs.getBoolean(key, def)) onKey else offKey), false) {}
-            b.setOnClickListener {
-                val now = !prefs.getBoolean(key, def)
-                prefs.edit().putBoolean(key, now).apply()
-                b.text = Lang.t(if (now) onKey else offKey).uppercase()
-            }
-            ovCard.addView(b)
-        }
-        ovCard.addView(note(Lang.t("pw_note")).apply { setPadding(0, dp(14), 0, 0) })
-        toggle("save_power", true, "pw_on", "pw_off")
-        toggle("vibrate", true, "vib_on", "vib_off")
-        ovCard.addView(button(Lang.t("ov_reset"), false) {
-            prefs.edit().remove("o_alpha").remove("o_scale").remove("o_theme").remove("o_color")
-                .remove("ox").remove("oy").remove("o_collapsed").apply()
-            recreate()
-        })
         col.addView(ovCard)
 
         // диагностика: видна только после секретного жеста (7 нажатий на строку «Версия»)
@@ -526,12 +469,6 @@ class MainActivity : Activity() {
             if (Access.updateRequired(this)) s += "\n" + Lang.t("upd_unsupported")
             updText.text = s
         }
-        val cfOk = try { CookieManager.getInstance().getCookie("https://royaleapi.com")?.contains("cf_clearance") == true } catch (_: Throwable) { false }
-        cfStatus.text = Lang.t(if (cfOk) "cf_ok" else "cf_no")
-        cfStatus.setTextColor(Color.parseColor(if (cfOk) "#4ADE80" else "#FFB84D"))
-        val ready = prefs.getBoolean("calibrated", false)
-        areaStatus.text = if (ready) Lang.t("area_ok") else Lang.t("area_no")
-        areaStatus.setTextColor(Color.parseColor(if (ready) "#4ADE80" else "#FFB84D"))
     }
 
     // ---------- запуск ----------
@@ -577,19 +514,6 @@ class MainActivity : Activity() {
             )
             moveTaskToBack(true)
         }
-    }
-
-    // ---------- «Как работает?» ----------
-    private fun showHelp() {
-        val tv = TextView(this).apply {
-            text = Lang.t("help_body"); setTextColor(Color.parseColor("#DCE6FF")); textSize = 14f
-            setPadding(dp(20), dp(8), dp(20), dp(6)); setLineSpacing(0f, 1.15f)
-        }
-        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-            .setTitle(Lang.t("help_title"))
-            .setView(ScrollView(this).apply { addView(tv) })
-            .setPositiveButton(Lang.t("help_ok"), null)
-            .show()
     }
 
     // Лог и фото одним ZIP в «Загрузки» (на Android 9 и старше в папку приложения)
