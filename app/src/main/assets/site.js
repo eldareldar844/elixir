@@ -1,4 +1,4 @@
-(function (qs, rid) {
+(function (qs, rid, html) {
   // Выполняется внутри страницы royaleapi.com (она уже прошла защиту сайта): все запросы идут одновременно.
   var sel = 'a[href^="/player/"]';
   function tagOf(a) {
@@ -36,6 +36,8 @@
       };
     });
   }
+  // Приложение само скачало страницу (быстрый путь без окна): только разбираем её
+  if (html != null) return parse(html);
   // Каждый ответ отдаём приложению сразу, как только он пришёл (чтобы не ждать самый медленный запрос)
   Promise.all(qs.map(function (q, i) {
     return fetch('/player/search/results?q=' + encodeURIComponent(q), { credentials: 'include' })

@@ -55,6 +55,8 @@ private const val SEARCH_CF_WAIT_MS = 6_000L
 // Пропуск Cloudflare подтверждаем заново, если прошло больше 20 минут (пока оверлей открыт)
 private const val WARM_REFRESH_MS = 20 * 60_000L
 private val MODES = setOf("trophies", "league", "tournament", "challenge")
+private const val SITE_DOWN_MS = 3 * 60_000L   // страница не загрузилась: столько сайт пропускаем
+private const val DIRECT_OFF_MS = 10 * 60_000L  // Cloudflare не пропустил прямой запрос: столько идём только через окно
 private const val RL_PAUSE_MS = 15 * 60_000L   // после ошибки 1015 на сайт не ходим столько
 private const val SITE_GAP_RETRY_MS = 12_000L  // между повторами фонового поиска страницу сайта грузим не чаще
 private const val SITE_LOADS_PER_RUN = 2        // за один поиск страницу сайта грузим не больше раз (основной круг и круг с перечитанными вариантами ника)
@@ -91,6 +93,15 @@ class CaptureService : Service() {
     @Volatile private var siteLoads = 0         // сколько раз страницу сайта загрузили в текущем поиске
     @Volatile private var siteGapMs = 0L        // пауза перед первой загрузкой в поиске (для повторов больше)
     @Volatile private var siteWhy = ""          // почему поиск по сайту не дал ответа (для debug.txt)
+    @Volatile private var siteDownUntil = 0L   // сайт не загружался: до этого времени его не ждём
+    @Volatile private var directOffUntil = 0L  // прямой запрос не прошёл: до этого времени только окно
+    @Volatile private var directLoads = 0      // прямых поисков в текущем поиске
+    @Volatile private var siteUa = ""          // user-agent скрытого окна (прямой запрос идёт с ним же)
+    private val siteTrace = StringBuffer()     // что происходило с сайтом (для лога)
+    private val netPool = Executors.newCachedThreadPool()
+    private fun trace(s: String) { if (siteTrace.length < 20_000) siteTrace.append("  ").append(s).append('\n') }
+    private fun debugOn() = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
+    private fun takeTrace(): String { val t = siteTrace.toString(); siteTrace.setLength(0); return if (t.isEmpty()) "" else "сайт:\n$t" }
     private fun rlMinutes(): Int = (((rlUntil - System.currentTimeMillis()) + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
     private fun rateLimitedNow() { rlUntil = System.currentTimeMillis() + RL_PAUSE_MS; cfSkipUntil = rlUntil; cfHit = true }
     @Volatile private var searchDeadline = Long.MAX_VALUE // до какого момента ищем игрока в текущем поиске
@@ -118,7 +129,7 @@ class CaptureService : Service() {
             "cf_open" -> main.post { ovRoot?.visibility = if (sp.getBoolean("cf_open", false)) View.GONE else View.VISIBLE }
             // проверка RoyaleApi пройдена в CheckActivity: пауза поиска по сайту снимается, повторы подхватят пропуск сами
             "cf_ok_ts" -> {
-                cfSkipUntil = 0L
+                cfSkipUntil = 0L; siteDownUntil = 0L; directOffUntil = 0L
                 markWarm()
                 if (!busy.get()) push(JSONObject().put("status", "hint").put("msg", Lang.t(if (retryActive) "cf_ok_retry" else "cf_ok_press")).put("retry", retryActive))
             }
@@ -141,6 +152,7 @@ class CaptureService : Service() {
         if (i == null) { stopSelf(); return START_NOT_STICKY }
         try {
         startFg()
+        DebugLog.newSession()
         if (!Access.isAllowed(this)) { stopSelf(); return START_NOT_STICKY }
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         prefs.edit().putBoolean("cf_open", false).apply()   // если окно проверки закрылось аварийно, оверлей не должен остаться скрытым
@@ -287,6 +299,7 @@ class CaptureService : Service() {
             settings.domStorageEnabled = true
             // обычный user-agent браузера без пометки WebView («; wv»): так Cloudflare реже требует проверку
             try { settings.userAgentString = settings.userAgentString.replace("; wv", "").replace(Regex("Version/\\d+\\.\\d+ "), "") } catch (_: Throwable) {}
+            siteUa = settings.userAgentString
             // cookie сайта (в том числе cf_clearance, пропуск после проверки) принимаем и сохраняем
             try {
                 val cm = CookieManager.getInstance()
@@ -545,11 +558,11 @@ class CaptureService : Service() {
     }
 
     // Что видно на странице поиска: игроки есть / это результаты без игроков / это проверка Cloudflare (на любом языке)
-    private val PAGE_JS = "(function(){var t=document.body?document.body.innerText:'';var n=document.querySelectorAll('a[href^=\\\"/player/\\\"]').length;" +
+    private val PAGE_JS = "(function(){var t=document.body?document.body.innerText:'';var ti=document.title;var n=document.querySelectorAll('a[href^=\\\"/player/\\\"]').length;" +
         "var cf=(n===0&&t.length<700&&/cloudflare|security|moment|момент|проверк|verify|human|robot/i.test(t+' '+document.title));" +
         "var ok=n>0||/possible matches|no players|no results/i.test(t)||(!cf&&/Player Search/i.test(t));" +
         "var rl=/error 1015|you are being rate limited|banned you temporarily/i.test(t);" +
-        "return JSON.stringify({href:location.href,ok:ok,cf:cf,rl:rl,txt:t});})()"
+        "return JSON.stringify({href:location.href,title:ti,ok:ok,cf:cf,rl:rl,txt:t});})()"
 
     // Скрытое окно открывает поиск royaleapi.com и отдаёт текст страницы с результатами. Если сайт показал проверку Cloudflare,
     // ждём до CF_WAIT_MS (она проходит сама за 5-10 секунд), но как только появились результаты, отдаём их сразу.
@@ -574,10 +587,21 @@ class CaptureService : Service() {
         loadGen++
         val url = "https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(nick, "UTF-8")
         main.post { searchWin(true); searchWeb?.onResume(); searchWeb?.loadUrl(url) }
-        val end = minOf(System.currentTimeMillis() + waitMs, cap)
+        val began = System.currentTimeMillis()
+        val end = minOf(began + waitMs, cap)
         var sawCf = false
+        var mark = 2_000L      // снимки состояния окна для лога: на 2, 4, 6 и 8 секунде
+        fun snapshot(label: String) {
+            val b = LinkedBlockingQueue<String>()
+            main.post { searchWeb?.evaluateJavascript(PAGE_JS) { b.offer(it ?: "") } }
+            val r = b.poll(400, TimeUnit.MILLISECONDS)
+            val o = try { JSONObject(JSONArray("[$r]").getString(0)) } catch (e: Exception) { null }
+            if (o == null) trace("$label: окно не отвечает")
+            else trace("$label: loaded=${searchLoaded != null} url=${o.optString("href")} title=[${o.optString("title").take(80)}] text=[${o.optString("txt").take(200).replace('\n', ' ')}]")
+        }
         while (System.currentTimeMillis() < end) {
             Thread.sleep(250)
+            if (debugOn() && System.currentTimeMillis() - began >= mark && mark <= 8_000L) { snapshot("${mark / 1000} с"); mark += 2_000L }
             if (searchLoaded == null) continue
             val box = LinkedBlockingQueue<String>()
             main.post { searchWeb?.evaluateJavascript(PAGE_JS) { box.offer(it ?: "") } }
@@ -589,9 +613,13 @@ class CaptureService : Service() {
             if (o.optBoolean("ok") && q == nick) {
                 if (sawCf) { cfSkipUntil = 0L; try { CookieManager.getInstance().flush() } catch (_: Throwable) {} }
                 markWarm()
+                trace("окно: готово за ${System.currentTimeMillis() - began} мс")
                 return o.optString("txt")
             }
         }
+        if (debugOn()) snapshot("конец ожидания ${System.currentTimeMillis() - began} мс")
+        // страница так и не загрузилась, и ждали мы по-настоящему (а не обрезаны потолком поиска): сайт пока пропускаем
+        if (!sawCf && searchLoaded == null && System.currentTimeMillis() - began >= 6_000L) siteDownUntil = System.currentTimeMillis() + SITE_DOWN_MS
         siteWhy = if (sawCf) "проверка Cloudflare не прошла за ${waitMs / 1000} с" else if (searchLoaded == null) "страница не загрузилась за ${waitMs / 1000} с" else "страница загрузилась, но результат поиска не распознан"
         if (sawCf) {                           // проверка не прошла за отведённое время: недолго не пробуем снова
             cfWait = true; cfHit = true
@@ -602,6 +630,79 @@ class CaptureService : Service() {
 
     private var siteRun = 0
 
+    // Прямой запрос к поиску сайта с cookie и user-agent скрытого окна, без загрузки страницы. null: не вышло.
+    private fun httpSearchPage(q: String): String? {
+        var con: java.net.HttpURLConnection? = null
+        val t = System.currentTimeMillis()
+        try {
+            con = java.net.URL("https://royaleapi.com/player/search/results?q=" + URLEncoder.encode(q, "UTF-8")).openConnection() as java.net.HttpURLConnection
+            con.connectTimeout = 1_000; con.readTimeout = 1_500
+            if (siteUa.isNotEmpty()) con.setRequestProperty("User-Agent", siteUa)
+            CookieManager.getInstance().getCookie("https://royaleapi.com")?.let { con.setRequestProperty("Cookie", it) }
+            con.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            con.setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+            val code = con.responseCode
+            val body = (if (code < 400) con.inputStream else con.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            trace("прямой запрос: код $code, ${body.length} симв., ${System.currentTimeMillis() - t} мс")
+            if (code == 429 || Regex("error 1015|you are being rate limited", RegexOption.IGNORE_CASE).containsMatchIn(body)) { rateLimitedNow(); return null }
+            if (code != 200) { directOffUntil = System.currentTimeMillis() + DIRECT_OFF_MS; return null }
+            return body
+        } catch (e: Exception) {
+            trace("прямой запрос: ${e.javaClass.simpleName} за ${System.currentTimeMillis() - t} мс")
+            directOffUntil = System.currentTimeMillis() + 60_000L
+            return null
+        } finally { try { con?.disconnect() } catch (_: Throwable) {} }
+    }
+
+    // HTML разбирается тем же кодом, что и в окне (assets/site.js). null: это не страница результатов.
+    private fun parseSitePage(html: String, js: String): List<ApiClient.SitePlayer>? {
+        val box = LinkedBlockingQueue<String>()
+        val code = js.trim() + "([],0," + JSONObject.quote(html) + ")"
+        main.post { searchWeb?.onResume(); searchWeb?.evaluateJavascript(code) { box.offer(it ?: "") } }
+        val raw = box.poll(1_200, TimeUnit.MILLISECONDS) ?: run { trace("разбор: окно не ответило"); return null }
+        val arr = try { JSONArray(raw) } catch (_: Exception) { return null }
+        val out = ArrayList<ApiClient.SitePlayer>()
+        for (k in 0 until arr.length()) {
+            val o = arr.getJSONObject(k)
+            out.add(ApiClient.SitePlayer(o.optString("n"), "#" + o.getString("t"), o.optString("c"), o.optBoolean("b")))
+        }
+        if (out.isEmpty() && !Regex("possible matches|no players|no results", RegexOption.IGNORE_CASE).containsMatchIn(html)) { trace("разбор: страница не распознана"); return null }
+        return out
+    }
+
+    // Быстрый путь без окна: сначала первый запрос, остальные варианты ника параллельно. null: идём старым путём через окно.
+    private fun directSearch(queries: List<String>, confident: (List<ApiClient.SitePlayer>) -> Boolean): ApiClient.SiteOut? {
+        val now = System.currentTimeMillis()
+        if (now < directOffUntil || directLoads >= SITE_LOADS_PER_RUN || !hasClearance()) return null
+        if (directLoads == 0 && now - lastSiteMs < siteGapMs) return null
+        directLoads++
+        return try {
+            val js = assets.open("site.js").bufferedReader().readText()
+            val first = httpSearchPage(queries[0])?.let { parseSitePage(it, js) } ?: return null
+            lastSiteMs = System.currentTimeMillis()
+            markWarm()
+            val players = LinkedHashMap<String, ApiClient.SitePlayer>()
+            for (p in first) players[p.tag] = p
+            if (first.isNotEmpty() && confident(first)) return ApiClient.SiteOut(first, Lang.t("s_fast", first.size))
+            var answered = 1
+            val cs = java.util.concurrent.ExecutorCompletionService<String?>(netPool)
+            val rest = queries.drop(1)
+            for (q in rest) cs.submit(java.util.concurrent.Callable<String?> { httpSearchPage(q) })
+            val end = minOf(System.currentTimeMillis() + 3_000, searchDeadline)
+            for (k in rest.indices) {
+                val f = cs.poll(maxOf(end - System.currentTimeMillis(), 1L), TimeUnit.MILLISECONDS) ?: break
+                val list = f.get()?.let { parseSitePage(it, js) } ?: continue
+                answered++
+                for (p in list) if (!players.containsKey(p.tag)) players[p.tag] = p
+                if (players.isNotEmpty() && confident(players.values.toList())) break
+            }
+            ApiClient.SiteOut(players.values.toList(), Lang.t("s_n", players.size, answered, queries.size))
+        } catch (e: Exception) {
+            trace("прямой путь: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
     // Сайт royaleapi.com через скрытое окно. Первый запрос загружается страницей (так проходит защита сайта),
     // остальные запросы выполняются из этой же страницы одновременно (assets/site.js).
     // confident(игроки): как только в любом ответе есть уверенное совпадение, остальные ответы не ждём.
@@ -609,6 +710,8 @@ class CaptureService : Service() {
         if (queries.isEmpty()) return null
         if (System.currentTimeMillis() < cfSkipUntil) { cfHit = true; return null } // сайт просил проверку: не ждём впустую
         if (System.currentTimeMillis() >= searchDeadline) return null
+        if (System.currentTimeMillis() < siteDownUntil) { siteWhy = "сайт недавно не загружался, пропущен"; trace(siteWhy); return null }
+        directSearch(queries, confident)?.let { return it }
         val firstText = fetchSearchText(queries[0]) ?: return null
         val firstPlayers = ApiClient.parseSearchText(firstText)
         if (firstPlayers.isNotEmpty() && confident(firstPlayers))
@@ -927,7 +1030,7 @@ class CaptureService : Service() {
                         if (gen != retryGen) return@Runnable
                         tries++
                         cfHit = false; cfWait = false
-                        siteLoads = 0; siteGapMs = SITE_GAP_RETRY_MS; siteWhy = ""   // повтор: страницу сайта не чаще, чем раз в SITE_GAP_RETRY_MS
+                        siteLoads = 0; directLoads = 0; siteGapMs = SITE_GAP_RETRY_MS; siteWhy = ""; siteTrace.setLength(0)   // повтор: страницу сайта не чаще, чем раз в SITE_GAP_RETRY_MS
                         val t1 = System.currentTimeMillis()
                         val sd = t1 + 7_000L
                         searchDeadline = sd
@@ -936,9 +1039,12 @@ class CaptureService : Service() {
                             freshApi().also { runApi = it }.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null, c.shown) { q, ok -> siteSearch(q, ok) }
                         } catch (e: Exception) {
                             val m = e.message ?: ""
+                            if (debugOn()) DebugLog.append(this, "повтор $tries: ошибка $m\n")
                             if (m.startsWith("API 401") || m.startsWith("API 403")) return@Runnable  // токен или IP не подходят: повторять бессмысленно
                             continue
                         }
+                        if (debugOn()) DebugLog.append(this, "повтор $tries: " + (if (out.deck != null) "deck " + out.deck.optString("player") else "вариантов ${out.choices.size}") +
+                            " | ${out.diag} | ${System.currentTimeMillis() - t1} ms" + (if (siteWhy.isNotEmpty()) "  site: $siteWhy" else "") + "\n" + takeTrace() + "\n")
                         if (gen != retryGen) return@Runnable
                         val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
                         if (out.deck != null) { push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times)); buzz(); return@Runnable }
@@ -988,7 +1094,7 @@ class CaptureService : Service() {
             push(JSONObject().put("status", "searching").put("nick", "…"))
             cfHit = false
             cfWait = false
-            siteLoads = 0; siteGapMs = 3_000L; siteWhy = ""   // новый поиск по кнопке: пауза минимальная
+            siteLoads = 0; directLoads = 0; siteGapMs = 3_000L; siteWhy = ""; siteTrace.setLength(0)   // новый поиск по кнопке: пауза минимальная
             api?.drainNotes()                                   // заметки прошлых поисков в диагностике только путают
             captureOn()
             val t0 = System.currentTimeMillis()
@@ -1067,7 +1173,7 @@ class CaptureService : Service() {
             // Цифра могла потеряться на кадре («809» вместо «8092»): если число короче 4 цифр или не прочитано, читаем ещё раз по свежему кадру
             // и берём более длинное
             val n1 = shownNum
-            if (needNum && curMode() == "trophies" && (n1 == null || n1 < 1000)) {   // в Лиге второй кадр ради числа не снимаем
+            if (needNum && curMode() == "trophies" && (n1 == null || n1 < 100 || n1 in 500..999)) {   // 100..499: это 14000+, перечитывать незачем   // в Лиге второй кадр ради числа не снимаем
                 val tu1 = System.currentTimeMillis()
                 val fr2 = try { grabStrips(true) } catch (_: Throwable) { null }
                 if (fr2 != null) {
@@ -1087,6 +1193,7 @@ class CaptureService : Service() {
             val hint = if (ocr.tessReady()) "" else Lang.t("hint_tess")
             if (nicks.isEmpty()) {
                 Stats.report(this, 0, 0, Stats.R_NN)
+                if (dbgOn) DebugLog.append(this, "${dbg}ник не прочитан\n\n")
                 push(JSONObject().put("status", "error").put("hint", hint)
                     .put("msg", Lang.t("err_nonick")))
                 return
@@ -1148,6 +1255,7 @@ class CaptureService : Service() {
             }
         } catch (e: Exception) {
             val m = e.message ?: Lang.t("err_generic")
+            if (debugOn()) DebugLog.append(this, "ошибка поиска: ${e.javaClass.simpleName} $m\n" + takeTrace() + "\n")
             // сбой сети или API при уже прочитанном нике: повторяем сами (кроме ошибок токена или IP)
             val again = lastCtx != null && !m.startsWith("API 401") && !m.startsWith("API 403")
             push(JSONObject().put("status", "error").put("msg", m).put("retry", again))
@@ -1176,7 +1284,6 @@ class CaptureService : Service() {
     private fun writeDebug(ocrLog: StringBuilder, nicks: List<String>, clans: List<String>, tag: String?, noClan: Boolean,
                            out: ApiClient.Outcome, tOcr: Long, tFind: Long) {
         try {
-            val f = java.io.File(filesDir, "debug.txt")
             val sb = StringBuilder()
             sb.append("== ").append(java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())).append(" v").append(Access.versionName(this)).append('\n')
             sb.append(ocrLog)
@@ -1188,9 +1295,9 @@ class CaptureService : Service() {
                 .append(" | ").append(out.diag).append(" | ocr ").append(tOcr).append(" ms, find ").append(tFind).append(" ms\n")
             out.deck?.optJSONObject("stats")?.optString("raw")?.let { sb.append("pol: ").append(it).append('\n') }
             if (lastTm.isNotEmpty()) sb.append("tm: ").append(lastTm).append('\n')
+            sb.append(takeTrace())
             sb.append('\n')
-            val old = if (f.exists()) f.readText() else ""
-            f.writeText((old + sb).takeLast(6000))
+            DebugLog.append(this, sb.toString())
         } catch (_: Throwable) {}
     }
 
@@ -1201,6 +1308,7 @@ class CaptureService : Service() {
         try { Stats.flush(applicationContext) } catch (_: Throwable) {}
         exec.shutdownNow()
         ioPool.shutdownNow()
+        netPool.shutdownNow()
         try { ocr.close() } catch (_: Throwable) {}
         vd?.release(); reader?.close(); projection?.stop()
         root?.let { try { wm.removeView(it) } catch (_: Exception) {} }

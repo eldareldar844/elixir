@@ -118,7 +118,20 @@ class ApiClient(private val token: String) {
             val body = try { getOrNull("/clans?name=${enc(q)}&limit=100") ?: getOrNull("/clans?name=${enc(q)}&limit=10") }
                 catch (e: RuntimeException) { if (e.message?.contains("interrupted") != true && !Thread.currentThread().isInterrupted && !cancelled) dbgNotes.add("${q.take(10)} -> ${e.message?.take(40)}"); throw e }
             if (body == null) { dbgNotes.add("${q.take(10)} -> API 400/404"); return emptyList() }
-            val items = JSONObject(body).getJSONArray("items")
+            val first = JSONObject(body)
+            val items = first.getJSONArray("items")
+            // первая страница заполнена: берём ещё до двух (только для основного запроса и пока есть время)
+            if (q == variants[0] && items.length() == 100) {
+                var after = first.optJSONObject("paging")?.optJSONObject("cursors")?.optString("after").orEmpty()
+                var page = 1
+                while (after.isNotEmpty() && page < 3 && !cancelled && hardDeadline - System.currentTimeMillis() > 2_500) {
+                    val next = try { JSONObject(getOrNull("/clans?name=${enc(q)}&limit=100&after=${enc(after)}") ?: break) } catch (_: Exception) { break }
+                    val more = next.getJSONArray("items")
+                    for (i in 0 until more.length()) items.put(more.getJSONObject(i))
+                    after = next.optJSONObject("paging")?.optJSONObject("cursors")?.optString("after").orEmpty()
+                    page++
+                }
+            }
             val out = ArrayList<Pair<Double, JSONObject>>()
             for (i in 0 until items.length()) {
                 val c = items.getJSONObject(i)
@@ -143,9 +156,13 @@ class ApiClient(private val token: String) {
         for (f in futs) f.cancel(true)
         val e0 = err
         if (found.isEmpty() && e0 != null) throw (e0 as? RuntimeException ?: RuntimeException(e0.message ?: Lang.t("e_api")))
-        return found
+        val sorted = found
             .sortedWith(compareByDescending<Pair<Double, JSONObject>> { it.first + (if (it.second.getString("name") == clan) 0.04 else if (it.second.getString("name").equals(clan, true)) 0.02 else 0.0) }.thenByDescending { it.second.optInt("members") })
-            .take(limit).map { ClanRef(it.second.getString("tag"), it.second.getString("name"), it.first >= 0.85) }
+        // «Destino ~運命~»: прочиталась только латиница, а одноимённых латинских кланов больше лимита. Такие берём сверх лимита.
+        fun cjk(t: String) = TextUtil.hasHan(t) || TextUtil.hasKana(t) || TextUtil.hasHangul(t)
+        val extra = if (cjk(clan)) emptyList() else sorted.drop(limit)
+            .filter { it.first >= 0.85 && cjk(it.second.getString("name")) }.take(5)
+        return (sorted.take(limit) + extra).map { ClanRef(it.second.getString("tag"), it.second.getString("name"), it.first >= 0.85) }
     }
 
     // Клан по тегу из строки «Клан: #8ROJOVPL». OCR мог потерять последний символ: пробуем дописать любой из 14 допустимых.

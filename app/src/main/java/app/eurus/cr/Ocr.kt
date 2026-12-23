@@ -386,7 +386,10 @@ class Ocr(private val dir: File) {
         // («PyccKne» вместо «Русские»). Если чисто кириллический результат Tesseract похож на латинский по скелету букв,
         // латиница была ошибкой: кириллический вариант идёт первым, латинский вторым (по обоим ищем клан).
         val cyrWins = latSure && te != null && te.second >= 55 && TextUtil.pureCyr(te.first) && TextUtil.sim(lat, te.first) >= 0.6
-        val dbgHead = "lat=[$lat] mask=[$maskT]" + (if (partialLat) " partial" else "") + (if (padScript && pd != null) " pad=[${pd.first}]/${pd.second}" else "") + (if (padF != null) " padwait${padWait}ms" else "") + (if (te != null) " tess=[${te.first}]/${te.second}" else "")
+        // Латинский ник: чтение Paddle идёт вторым вариантом («AncientNatsu»: ML Kit ошибается в букве, Paddle нет)
+        val padLat: String? = if (nickLine && pd != null && pd.second >= 80 && TextUtil.isCleanLatin(pd.first) && TextUtil.plausible(pd.first) &&
+            TextUtil.skeleton(pd.first) != TextUtil.skeleton(lat)) pd.first else null
+        val dbgHead = "lat=[$lat] mask=[$maskT]" + (if (partialLat) " partial" else "") + (if (pd != null) " pad=[${pd.first}]/${pd.second}" else "") + (if (padF != null) " padwait${padWait}ms" else "") + (if (te != null) " tess=[${te.first}]/${te.second}" else "")
 
         if (latSure && !full) {
             big.recycle()
@@ -400,6 +403,7 @@ class Ocr(private val dir: File) {
             else if (teCyr && te != null && TextUtil.pureCyr(te.first)) fastC.add(te.first)
             for (x in listOf(lat, maskT)) if (x.isNotBlank() && TextUtil.isCleanLatin(x) && TextUtil.plausible(x)) fastC.add(x)
             if (teCyr && te != null) fastC.add(te.first)
+            if (padLat != null) fastC.add(minOf(1, fastC.size), padLat)
             return Result(finish(fastC, nickLine, 5), listOf(lat, maskT).filter { it.isNotBlank() } + listOfNotNull(te?.first),
                 sure = true, fast = true, dbg = dbgHead + " ⏱${el()}ms")
         }
@@ -527,6 +531,7 @@ class Ocr(private val dir: File) {
             val better = ordered.drop(1).firstOrNull { x -> TextUtil.isCleanLatin(x) && TextUtil.plausible(x) && TextUtil.core(x).length >= firstLen + 3 && TextUtil.sim(ordered[0], x) < 0.6 }
             if (better != null) { ordered.remove(better); ordered.add(0, better) }
         }
+        if (padLat != null) ordered.add(minOf(1, ordered.size), padLat)
         val seen = HashSet<String>()
         val unique = ordered.filter { it.isNotBlank() && TextUtil.core(it).isNotEmpty() && seen.add(TextUtil.skeleton(it)) }
         // непохожее на ник (сплошные знаки) уходит в конец списка

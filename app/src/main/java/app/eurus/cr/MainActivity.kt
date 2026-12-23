@@ -455,7 +455,11 @@ class MainActivity : Activity() {
         }
         dbgCard.addView(dbgBtn)
         dbgCard.addView(dbgTxt)
-        dbgCard.addView(button(Lang.t("dbg_copy"), false) { if (dbgFile.exists()) copy("eurus-debug", dbgFile.readText()) })
+        dbgCard.addView(button(Lang.t("dbg_copy"), false) {
+            val all = DebugLog.all(this)
+            // большой текст буфер обмена не принимает: такой лог сохраняем файлом в «Загрузки»
+            if (all.length <= 100_000 || Build.VERSION.SDK_INT < 29) copy("eurus-debug", all.takeLast(100_000)) else saveLog(all)
+        })
         if (prefs.getBoolean("dev", false)) col.addView(dbgCard)
 
         // канал
@@ -597,4 +601,19 @@ class MainActivity : Activity() {
             .setPositiveButton(Lang.t("help_ok"), null)
             .show()
     }
+
+    private fun saveLog(text: String) {
+        if (Build.VERSION.SDK_INT < 29) return
+        try {
+            val name = "eurus-debug-" + java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US).format(java.util.Date()) + ".txt"
+            val v = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+            }
+            val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return
+            contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
+            android.widget.Toast.makeText(this, "Download/$name", android.widget.Toast.LENGTH_LONG).show()
+        } catch (_: Throwable) {}
+    }
+
 }
