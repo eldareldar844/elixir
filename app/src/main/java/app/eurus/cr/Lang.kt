@@ -112,11 +112,11 @@ object Lang {
         "help_title" to ("Как работает?" to "How it works"),
         "help_ok" to ("Понятно" to "Got it"),
         "dbg_title" to ("Диагностика" to "Diagnostics"),
-        "dbg_on" to ("Сохранять данные последнего поиска: ВКЛ" to "Save last search data: ON"),
-        "dbg_off" to ("Сохранять данные последнего поиска: ВЫКЛ" to "Save last search data: OFF"),
-        "dbg_note" to ("Включи, сделай поиск и нажми «Скопировать», затем пришли текст разработчику. Кадры ника и клана сохраняются в Pictures/eurus-debug." to
-            "Turn on, run a search and tap “Copy”, then send the text to the developer. Nick and clan frames are saved to Pictures/eurus-debug."),
-        "dbg_copy" to ("Скопировать" to "Copy"),
+        "dbg_on" to ("Сохранять лог и фото: ВКЛ" to "Save log and photos: ON"),
+        "dbg_off" to ("Сохранять лог и фото: ВЫКЛ" to "Save log and photos: OFF"),
+        "dbg_note" to ("Включи, сделай поиск и нажми «Скачать»: полный лог и фото ника и клана сохранятся одним ZIP в «Загрузки». Пришли этот файл разработчику." to
+            "Turn on, run a search and tap “Download”: the full log with nick and clan photos is saved as one ZIP to Downloads. Send that file to the developer."),
+        "dbg_save" to ("Скачать" to "Download"),
         "dbg_empty" to ("Пока нет данных" to "No data yet"),
         "ov_title" to ("Окно оверлея" to "Overlay window"),
         "ov_note" to ("Изменения применяются сразу. Положение запоминается: перетащи окно за верхнюю полоску. Тап по полоске сворачивает окно в значок, тап по значку возвращает его." to

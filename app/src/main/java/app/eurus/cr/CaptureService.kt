@@ -107,7 +107,7 @@ class CaptureService : Service() {
     @Volatile private var searchDeadline = Long.MAX_VALUE // до какого момента ищем игрока в текущем поиске
     @Volatile private var retryGen = 0          // увеличивается при каждом новом поиске: старые фоновые повторы останавливаются
     @Volatile private var retryActive = false
-    private class RetryCtx(val nicks: List<String>, val clans: List<String>, val noClan: Boolean, val clanTag: String?, val shown: Int? = null)
+    private class RetryCtx(val nicks: List<String>, val clans: List<String>, val noClan: Boolean, val clanTag: String?, val shown: Int? = null, val raw: List<String> = emptyList())
     @Volatile private var lastTm = ""            // время этапов последнего поиска (для debug.txt)
     @Volatile private var lastNum: Int? = null   // число под кланом, прочитанное в последнем поиске (для debug.txt)
     @Volatile private var lastCtx: RetryCtx? = null
@@ -560,9 +560,10 @@ class CaptureService : Service() {
     // Что видно на странице поиска: игроки есть / это результаты без игроков / это проверка Cloudflare (на любом языке)
     private val PAGE_JS = "(function(){var t=document.body?document.body.innerText:'';var ti=document.title;var n=document.querySelectorAll('a[href^=\\\"/player/\\\"]').length;" +
         "var cf=(n===0&&t.length<700&&/cloudflare|security|moment|момент|проверк|verify|human|robot/i.test(t+' '+document.title));" +
-        "var ok=n>0||/possible matches|no players|no results/i.test(t)||(!cf&&/Player Search/i.test(t));" +
+        "var ok=n>0||/possible match|no players|no results/i.test(t)||(!cf&&/Player Search/i.test(t));" +
         "var rl=/error 1015|you are being rate limited|banned you temporarily/i.test(t);" +
-        "return JSON.stringify({href:location.href,title:ti,ok:ok,cf:cf,rl:rl,txt:t});})()"
+        "var res=n>0||/possible match|no players|no results/i.test(t);var rd=document.readyState;" +
+        "return JSON.stringify({res:res,rd:rd,href:location.href,title:ti,ok:ok,cf:cf,rl:rl,txt:t});})()"
 
     // Скрытое окно открывает поиск royaleapi.com и отдаёт текст страницы с результатами. Если сайт показал проверку Cloudflare,
     // ждём до CF_WAIT_MS (она проходит сама за 5-10 секунд), но как только появились результаты, отдаём их сразу.
@@ -590,6 +591,7 @@ class CaptureService : Service() {
         val began = System.currentTimeMillis()
         val end = minOf(began + waitMs, cap)
         var sawCf = false
+        var prevLen = -1       // пока сигнала «загружено» нет: берём страницу, когда результаты видны и текст перестал расти
         var mark = 2_000L      // снимки состояния окна для лога: на 2, 4, 6 и 8 секунде
         fun snapshot(label: String) {
             val b = LinkedBlockingQueue<String>()
@@ -602,7 +604,6 @@ class CaptureService : Service() {
         while (System.currentTimeMillis() < end) {
             Thread.sleep(250)
             if (debugOn() && System.currentTimeMillis() - began >= mark && mark <= 8_000L) { snapshot("${mark / 1000} с"); mark += 2_000L }
-            if (searchLoaded == null) continue
             val box = LinkedBlockingQueue<String>()
             main.post { searchWeb?.evaluateJavascript(PAGE_JS) { box.offer(it ?: "") } }
             val raw = box.poll(1500, TimeUnit.MILLISECONDS) ?: continue
@@ -610,7 +611,10 @@ class CaptureService : Service() {
             val q = try { android.net.Uri.parse(o.optString("href")).getQueryParameter("q") } catch (e: Exception) { null }
             if (o.optBoolean("rl")) { siteWhy = "ошибка 1015 (частые запросы)"; rateLimitedNow(); return null }   // ошибка 1015: ждать нечего
             if (o.optBoolean("cf")) { sawCf = true; continue }   // проверка идёт: ждём, она проходит сама
-            if (o.optBoolean("ok") && q == nick) {
+            val len = o.optString("txt").length
+            val ready = if (searchLoaded != null) o.optBoolean("ok") else o.optBoolean("res") && len == prevLen
+            prevLen = len
+            if (ready && q == nick) {
                 if (sawCf) { cfSkipUntil = 0L; try { CookieManager.getInstance().flush() } catch (_: Throwable) {} }
                 markWarm()
                 trace("окно: готово за ${System.currentTimeMillis() - began} мс")
@@ -666,7 +670,7 @@ class CaptureService : Service() {
             val o = arr.getJSONObject(k)
             out.add(ApiClient.SitePlayer(o.optString("n"), "#" + o.getString("t"), o.optString("c"), o.optBoolean("b")))
         }
-        if (out.isEmpty() && !Regex("possible matches|no players|no results", RegexOption.IGNORE_CASE).containsMatchIn(html)) { trace("разбор: страница не распознана"); return null }
+        if (out.isEmpty() && !Regex("possible match|no players|no results", RegexOption.IGNORE_CASE).containsMatchIn(html)) { trace("разбор: страница не распознана"); return null }
         return out
     }
 
@@ -688,7 +692,7 @@ class CaptureService : Service() {
             val cs = java.util.concurrent.ExecutorCompletionService<String?>(netPool)
             val rest = queries.drop(1)
             for (q in rest) cs.submit(java.util.concurrent.Callable<String?> { httpSearchPage(q) })
-            val end = minOf(System.currentTimeMillis() + 3_000, searchDeadline)
+            val end = minOf(System.currentTimeMillis() + 3_000, searchDeadline - 700)   // запас, чтобы успеть отдать то, что пришло
             for (k in rest.indices) {
                 val f = cs.poll(maxOf(end - System.currentTimeMillis(), 1L), TimeUnit.MILLISECONDS) ?: break
                 val list = f.get()?.let { parseSitePage(it, js) } ?: continue
@@ -730,7 +734,7 @@ class CaptureService : Service() {
                 }
             }
         }
-        val end = minOf(System.currentTimeMillis() + 5_000, searchDeadline)
+        val end = minOf(System.currentTimeMillis() + 5_000, searchDeadline - 300)
         var answered = 0; var early = false; var finished = false
         while (!finished && !early) {
             val left = end - System.currentTimeMillis()
@@ -1036,7 +1040,7 @@ class CaptureService : Service() {
                         searchDeadline = sd
                         noClanSearch = true
                         val out = try {
-                            freshApi().also { runApi = it }.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null, c.shown) { q, ok -> siteSearch(q, ok) }
+                            freshApi().also { runApi = it; it.rawClans = c.raw }.lookup(c.nicks, c.clans, c.noClan, c.clanTag, sd, sd + 2_000L, null, c.shown) { q, ok -> siteSearch(q, ok) }
                         } catch (e: Exception) {
                             val m = e.message ?: ""
                             if (debugOn()) DebugLog.append(this, "повтор $tries: ошибка $m\n")
@@ -1152,7 +1156,11 @@ class CaptureService : Service() {
                 if (dbgOn) {
                     dbg.append("#${attempt + 1} nick: ${nickR.dbg}\n")
                     if (clanR != null) dbg.append("#${attempt + 1} clan: ${clanR.dbg}\n")
-                    if (attempt == 0) { saveDbg(fr.nick, "eurus_nick_$t0.png"); saveDbg(fr.clan, "eurus_clan_$t0.png") }
+                    if (attempt == 0) {
+                        val at = java.text.SimpleDateFormat("HH-mm-ss", java.util.Locale.US).format(java.util.Date(t0))
+                        DebugLog.saveImage(this, fr.nick, "${at}_nick.png"); DebugLog.saveImage(this, fr.clan, "${at}_clan.png")
+                        dbg.append("фото: ${at}_nick.png, ${at}_clan.png\n")
+                    }
                 }
                 if (!numLate) fr.num?.recycle(); fr.nick.recycle(); if (!clanLate) fr.clan.recycle() // если распознаватель ещё читает полоску клана, её не трогаем
                 // повторный кадр дал те же варианты, что и предыдущий: ещё один ничего не изменит
@@ -1205,7 +1213,7 @@ class CaptureService : Service() {
             val sd = maxOf(t0 + SEARCH_BUDGET_MS, System.currentTimeMillis() + (if (clans.isNotEmpty() || clanTag != null) 7_000L else 4_000L))   // с известным кланом сайт идёт после клана, ему нужно время
             searchDeadline = sd
             noClanSearch = true   // сайт теперь полноценный запасной путь и при известном клане: ждём его как без клана
-            lastCtx = RetryCtx(nicks, clans, noClan, clanTag, shownNum)
+            lastCtx = RetryCtx(nicks, clans, noClan, clanTag, shownNum, clanRaw.toList())
             lastNum = shownNum
             val nicksNow = nicks
             val clansNow = clans
@@ -1213,7 +1221,7 @@ class CaptureService : Service() {
             val doClan = !noClan && clanTag == null && !clanBlank && (fastClan || clans.isEmpty())
             val moreF = if (fastNick || doClan) ioPool.submit(java.util.concurrent.Callable<ApiClient.Extra> { rereadAll(nicksNow, clansNow, fastNick, doClan) }) else null
             val tl0 = System.currentTimeMillis()
-            val out = freshApi().also { runApi = it }.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF, shownNum) { q, ok -> siteSearch(q, ok) }
+            val out = freshApi().also { runApi = it; it.rawClans = clanRaw.toList() }.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF, shownNum) { q, ok -> siteSearch(q, ok) }
             tm.append("lookup ${System.currentTimeMillis() - tl0}")
             lastTm = tm.toString()
             moreF?.cancel(false)
@@ -1265,20 +1273,6 @@ class CaptureService : Service() {
             sleepSearch()
             busy.set(false)
         }
-    }
-
-    // Диагностика (включается в главном меню): кадры ника и клана в Pictures/eurus-debug и текст последних поисков
-    private fun saveDbg(bmp: Bitmap, name: String) {
-        if (Build.VERSION.SDK_INT < 29) return
-        try {
-            val v = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
-                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, "Pictures/eurus-debug")
-            }
-            val uri = contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v) ?: return
-            contentResolver.openOutputStream(uri)?.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        } catch (_: Throwable) {}
     }
 
     private fun writeDebug(ocrLog: StringBuilder, nicks: List<String>, clans: List<String>, tag: String?, noClan: Boolean,

@@ -292,6 +292,10 @@ object TextUtil {
             val t = q?.trim().orEmpty()
             if (t.isNotEmpty() && core(t).length >= 3) out.add(t)
         }
+        // Сначала сами чтения и они же без последнего знака («HulkH» -> «Hulk»), чтобы варианты первого не заняли все места
+        val base = nicks.take(3).mapNotNull { searchQuery(it) }
+        base.forEach { add(it) }
+        base.take(2).filter { core(it).length >= 6 }.forEach { add(it.dropLast(1)) }
         for ((idx, n) in nicks.take(3).withIndex()) {
             val q = searchQuery(n) ?: continue
             add(q)

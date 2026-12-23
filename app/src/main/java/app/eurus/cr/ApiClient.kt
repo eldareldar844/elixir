@@ -47,6 +47,8 @@ class ApiClient(private val token: String) {
     @Volatile private var cancelled = false
     @Volatile private var shownNum: Int? = null   // число под кланом на экране в текущем поиске
     fun cancel() { cancelled = true }
+    /** Строка клана со всеми знаками, как прочитана с экрана. */
+    @Volatile var rawClans: List<String> = emptyList()
     /** Режим игры, выбранный на главном экране: "trophies" (Кубки), "league" (Лига), "tournament" (Турнир). */
     @Volatile var mode: String = "trophies"
     /** Типы боёв в журнале API, которые относятся к выбранному режиму. */
@@ -110,9 +112,11 @@ class ApiClient(private val token: String) {
 
     // Все кланы с похожим названием: варианты названия запрашиваем параллельно, только первая страница (100 кланов).
     // Лучшие по сходству и размеру, не больше 15. Как только найден почти точный клан, остальные ответы не ждём.
-    private fun clanCandidates(clan: String, limit: Int = 15): List<ClanRef> {
+    private fun clanCandidates(clan: String, limit: Int = 15, deep: Boolean = false): List<ClanRef> {
         val thr = TextUtil.threshold(clan, 0.6)
-        val variants = TextUtil.clanQueryVariants(clan)
+        // название с «!!» и прочими знаками: ищем его и так, и такие кланы проверяем первыми
+        val exact = rawClans.map { it.trim() }.filter { it.length > clan.length && it.startsWith(clan, true) && it.drop(clan.length).none { ch -> ch.isLetterOrDigit() } }.distinct()
+        val variants = (TextUtil.clanQueryVariants(clan) + exact.take(2)).distinct()
         if (variants.isEmpty()) return emptyList()
         fun fetch(q: String): List<Pair<Double, JSONObject>> {
             val body = try { getOrNull("/clans?name=${enc(q)}&limit=100") ?: getOrNull("/clans?name=${enc(q)}&limit=10") }
@@ -121,7 +125,7 @@ class ApiClient(private val token: String) {
             val first = JSONObject(body)
             val items = first.getJSONArray("items")
             // первая страница заполнена: берём ещё до двух (только для основного запроса и пока есть время)
-            if (q == variants[0] && items.length() == 100) {
+            if (deep && q == variants[0] && items.length() == 100) {
                 var after = first.optJSONObject("paging")?.optJSONObject("cursors")?.optString("after").orEmpty()
                 var page = 1
                 while (after.isNotEmpty() && page < 3 && !cancelled && hardDeadline - System.currentTimeMillis() > 2_500) {
@@ -151,13 +155,13 @@ class ApiClient(private val token: String) {
             val r = try { cs.take().get() } catch (e: java.util.concurrent.ExecutionException) { err = (e.cause as? Exception) ?: e; continue }
             var strongHere = false
             for ((sc, c) in r) if (seen.add(c.getString("tag"))) { found.add(sc to c); if (sc >= 0.85) strongHere = true }
-            if (strongHere) break
+            if (strongHere && exact.isEmpty()) break
         }
         for (f in futs) f.cancel(true)
         val e0 = err
         if (found.isEmpty() && e0 != null) throw (e0 as? RuntimeException ?: RuntimeException(e0.message ?: Lang.t("e_api")))
         val sorted = found
-            .sortedWith(compareByDescending<Pair<Double, JSONObject>> { it.first + (if (it.second.getString("name") == clan) 0.04 else if (it.second.getString("name").equals(clan, true)) 0.02 else 0.0) }.thenByDescending { it.second.optInt("members") })
+            .sortedWith(compareByDescending<Pair<Double, JSONObject>> { it.first + (if (exact.any { e -> e.equals(it.second.getString("name"), true) }) 0.1 else 0.0) + (if (it.second.getString("name") == clan) 0.04 else if (it.second.getString("name").equals(clan, true)) 0.02 else 0.0) }.thenByDescending { it.second.optInt("members") })
         // «Destino ~運命~»: прочиталась только латиница, а одноимённых латинских кланов больше лимита. Такие берём сверх лимита.
         fun cjk(t: String) = TextUtil.hasHan(t) || TextUtil.hasKana(t) || TextUtil.hasHangul(t)
         val extra = if (cjk(clan)) emptyList() else sorted.drop(limit)
@@ -649,8 +653,8 @@ class ApiClient(private val token: String) {
                     diag.add(Lang.t("d_clan", c.take(14), hit.clans, hit.members))
                     if (hit.clans > 0) anyClans = true
                     // Число от 1000 уверенно выбирает игрока, но в первых 15 кланах его нет: у названия много однофамильцев, смотрим следующие (до 40)
-                    if (hit.tag == null && mode == "trophies" && (shownNum ?: 0) >= 1000 && !cancelled) {
-                        val moreClans = clanCandidates(c, 40).drop(15)
+                    if (hit.tag == null && mode == "trophies" && shownNum?.let { it >= 1000 || it < 500 } == true && !cancelled) {
+                        val moreClans = clanCandidates(c, 40, true).drop(15)
                         if (moreClans.isNotEmpty()) {
                             val h2 = scanClans(nicks, moreClans)
                             diag.add(Lang.t("d_clan", c.take(14), h2.clans, h2.members))
@@ -807,7 +811,7 @@ class ApiClient(private val token: String) {
                     if (numberFits(shown, d.optJSONObject("stats")) != false) { d2 = d; t2 = a; break }
                 }
                 if (d2 != null) { deck = d2; tag = t2; verified = true }
-                else if (nameSim >= 0.75) { deck.put("numMiss", true) }   // ник почти совпал, а число нет (возможно, выбран не тот режим): колоду показываем с пометкой
+                else if (nameSim >= 0.75 && shown >= 1000) { deck.put("numMiss", true) }   // ник почти совпал, а число нет (возможно, выбран не тот режим): колоду показываем с пометкой
                 else { numNote = Lang.t("d_numbad", shown); found = listOf(Choice(pname, deck.optString("clan"), tag ?: "", nameSim)); deck = null; tag = null }
             } else verified = ok == true
         }

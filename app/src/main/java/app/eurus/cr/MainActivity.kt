@@ -442,11 +442,6 @@ class MainActivity : Activity() {
         val dbgCard = card()
         dbgCard.addView(heading(Lang.t("dbg_title")))
         dbgCard.addView(note(Lang.t("dbg_note")))
-        val dbgFile = java.io.File(filesDir, "debug.txt")
-        val dbgTxt = TextView(this).apply {
-            text = if (dbgFile.exists()) dbgFile.readText().takeLast(2500) else Lang.t("dbg_empty")
-            textSize = 9f; setTextColor(Color.parseColor("#B8C7E6")); setTextIsSelectable(true); setPadding(0, dp(6), 0, 0)
-        }
         val dbgBtn = button(Lang.t(if (prefs.getBoolean("debug", false)) "dbg_on" else "dbg_off"), false) {}
         dbgBtn.setOnClickListener {
             val now = !prefs.getBoolean("debug", false)
@@ -454,12 +449,7 @@ class MainActivity : Activity() {
             dbgBtn.text = Lang.t(if (now) "dbg_on" else "dbg_off").uppercase()
         }
         dbgCard.addView(dbgBtn)
-        dbgCard.addView(dbgTxt)
-        dbgCard.addView(button(Lang.t("dbg_copy"), false) {
-            val all = DebugLog.all(this)
-            // большой текст буфер обмена не принимает: такой лог сохраняем файлом в «Загрузки»
-            if (all.length <= 100_000 || Build.VERSION.SDK_INT < 29) copy("eurus-debug", all.takeLast(100_000)) else saveLog(all)
-        })
+        dbgCard.addView(button(Lang.t("dbg_save"), false) { saveLog() })
         if (prefs.getBoolean("dev", false)) col.addView(dbgCard)
 
         // канал
@@ -602,18 +592,26 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun saveLog(text: String) {
-        if (Build.VERSION.SDK_INT < 29) return
+    // Лог и фото одним ZIP в «Загрузки» (на Android 9 и старше в папку приложения)
+    private fun saveLog() {
+        fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_LONG).show()
+        if (DebugLog.isEmpty(this)) { toast(Lang.t("dbg_empty")); return }
         try {
-            val name = "eurus-debug-" + java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US).format(java.util.Date()) + ".txt"
-            val v = android.content.ContentValues().apply {
-                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
-                put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain")
+            val name = "eurus-debug-" + java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US).format(java.util.Date()) + ".zip"
+            if (Build.VERSION.SDK_INT >= 29) {
+                val v = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(android.provider.MediaStore.Downloads.MIME_TYPE, "application/zip")
+                }
+                val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: throw java.io.IOException("insert")
+                (contentResolver.openOutputStream(uri) ?: throw java.io.IOException("open")).use { DebugLog.zip(this, it) }
+                toast("Download/$name")
+            } else {
+                val f = java.io.File(getExternalFilesDir(null), name)
+                f.outputStream().use { DebugLog.zip(this, it) }
+                toast(f.absolutePath)
             }
-            val uri = contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v) ?: return
-            contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
-            android.widget.Toast.makeText(this, "Download/$name", android.widget.Toast.LENGTH_LONG).show()
-        } catch (_: Throwable) {}
+        } catch (e: Exception) { toast("ZIP: ${e.message}") }
     }
 
 }
