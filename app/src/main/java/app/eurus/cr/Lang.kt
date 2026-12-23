@@ -61,9 +61,9 @@ object Lang {
         "cf_no" to ("Не пройдена или устарела" to "Not passed or expired"),
         "cf_wait" to ("Если появится галочка «Подтвердите, что вы человек», нажми на неё. Окно закроется само." to
             "If a “Verify you are human” box appears, tap it. The window closes by itself."),
-        "cf_note" to ("Сайт royaleapi.com иногда просит подтвердить, что ты не бот. Пройди проверку здесь: после этого поиск работает без задержек. Если сайт запросит её снова, в оверлее появится кнопка." to
-            "royaleapi.com sometimes asks you to confirm you are not a bot. Pass the check here and search works without delays. If the site asks again, a button appears in the overlay."),
-        "cf_need" to ("Пройдите проверку RoyaleApi повторно. Прочитано: %s" to "Please pass the RoyaleApi check again. Read: %s"),
+        "cf_note" to ("Сайт royaleapi.com иногда просит подтвердить, что ты не бот. Пройди проверку здесь: после этого поиск работает без задержек. Если сайт запросит её снова, оверлей напишет об этом." to
+            "royaleapi.com sometimes asks you to confirm you are not a bot. Pass the check here and search works without delays. If the site asks again, the overlay tells you."),
+        "cf_need" to ("Пройди проверку RoyaleApi в приложении" to "Pass the RoyaleApi check in the app"),
         "cf_ok_retry" to ("Проверка пройдена, ищу дальше…" to "Check passed, searching…"),
         "cf_ok_press" to ("Проверка пройдена. Нажми ПОИСК" to "Check passed. Tap SEARCH"),
         "cf_open_fail" to ("Не удалось открыть проверку. Открой eurus deck и нажми «Пройти проверку»" to

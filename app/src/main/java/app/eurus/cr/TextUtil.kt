@@ -434,7 +434,7 @@ object TextUtil {
 
     /** Строка для поиска: буквы/цифры любых алфавитов, всё остальное -> пробел. null, если искать нечего. */
     fun searchQuery(s: String): String? {
-        val n = Normalizer.normalize(stripMarks(s), Normalizer.Form.NFKC)
+        val n = Normalizer.normalize(stripMarks(s.replace('İ', 'I').replace('ı', 'i')), Normalizer.Form.NFKC)
         val sb = StringBuilder(); var space = true
         for (cp in cps(n)) {
             val t = Character.getType(cp)

@@ -72,7 +72,7 @@ class ApiClient(private val token: String) {
         for (attempt in 0 until 3) {
             val rem = hardDeadline - System.currentTimeMillis()
             if (rem < 400 || cancelled) break
-            if (attempt > 0 && last != null) try { Thread.sleep(120) } catch (_: InterruptedException) { break }   // настоящий обрыв связи: повторяем, пока есть время
+            if (attempt > 0 && last != null) try { Thread.sleep(120) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }   // настоящий обрыв связи: повторяем, пока есть время
             val client = if (rem < 3000) http.newBuilder().callTimeout(rem, TimeUnit.MILLISECONDS).build() else http
             try {
                 val req = Request.Builder().url(base + path)
@@ -115,8 +115,8 @@ class ApiClient(private val token: String) {
     private fun clanCandidates(clan: String, limit: Int = 15, deep: Boolean = false): List<ClanRef> {
         val thr = TextUtil.threshold(clan, 0.6)
         // название с «!!» и прочими знаками: ищем его и так, и такие кланы проверяем первыми
-        val exact = rawClans.map { it.trim() }.filter { it.length > clan.length && it.startsWith(clan, true) && it.drop(clan.length).none { ch -> ch.isLetterOrDigit() } }.distinct()
-        val variants = (TextUtil.clanQueryVariants(clan) + exact.take(2)).distinct()
+        val exact = rawClans.map { it.trim() }.filter { TextUtil.core(it) == TextUtil.core(clan) && TextUtil.searchQuery(it) != it }.distinct()
+        val variants = (TextUtil.clanQueryVariants(clan) + exact.take(3)).distinct()
         if (variants.isEmpty()) return emptyList()
         fun fetch(q: String): List<Pair<Double, JSONObject>> {
             val body = try { getOrNull("/clans?name=${enc(q)}&limit=100") ?: getOrNull("/clans?name=${enc(q)}&limit=10") }
@@ -572,6 +572,9 @@ class ApiClient(private val token: String) {
         if (stats == null) return null
         if (mode == "tournament" || mode == "challenge") return null   // кубки турнира и испытания в профиле не хранятся: сверить нечем
         val t = stats.optInt("trophies", -1); val med = stats.optInt("medals", -1); val league = stats.optInt("league", 0)
+        // в лигах без медалей на экране «Лига N»: читается одна цифра. Совпавшая лига игрока не подтверждает (таких много),
+        // а несовпавшая отсеивает
+        if (mode == "league" && n in 1..7) return if (league > 0 && league != n) false else null
         if (t < 0 && med < 0) return null
         if (mode == "trophies") return if (t < 0) null else trophyFits(n, t)
         if (trophyFits(n, t)) return true
@@ -654,12 +657,15 @@ class ApiClient(private val token: String) {
                     if (hit.clans > 0) anyClans = true
                     // Число от 1000 уверенно выбирает игрока, но в первых 15 кланах его нет: у названия много однофамильцев, смотрим следующие (до 40)
                     if (hit.tag == null && mode == "trophies" && shownNum?.let { it >= 1000 || it < 500 } == true && !cancelled) {
-                        val moreClans = clanCandidates(c, 40, true).drop(15)
-                        if (moreClans.isNotEmpty()) {
-                            val h2 = scanClans(nicks, moreClans)
-                            diag.add(Lang.t("d_clan", c.take(14), h2.clans, h2.members))
-                            if (h2.tag != null) hit = h2
+                        val big = (shownNum ?: 0) >= 1000   // такое число выбирает игрока точно: можно смотреть до 100 кланов
+                        var seenClans = 0; var seenMembers = 0
+                        for (part in clanCandidates(c, if (big) 100 else 40, true).drop(15).chunked(25)) {
+                            if (cancelled || winner.get() != null || hardDeadline - System.currentTimeMillis() < 1_500) break
+                            val h2 = scanClans(nicks, part)
+                            seenClans += h2.clans; seenMembers += h2.members
+                            if (h2.tag != null) { hit = h2; break }
                         }
+                        if (seenClans > 0) diag.add(Lang.t("d_clan", c.take(14), seenClans, seenMembers))
                     }
                     if (hit.tag != null) { winner.compareAndSet(null, hit.tag); alts.addAll(hit.alts); break }
                     choices.addAll(hit.choices)
@@ -690,7 +696,7 @@ class ApiClient(private val token: String) {
         // Сайт royaleapi.com блокирует частые запросы (Cloudflare 1015), поэтому за один поиск страница грузится не больше двух раз.
         val siteF: Future<*>? = if (qs.isEmpty()) null else orch.submit(Runnable {
             try {
-                if (haveClan) clanDone.await(6, TimeUnit.SECONDS)
+                if (haveClan) clanDone.await(2_500, TimeUnit.MILLISECONDS)
                 if (winner.get() != null || cancelled) return@Runnable
                 val out = site(qs) { ps -> strictTag(ps, nicks, clan0, noClan) != null }
                 if (winner.get() != null) return@Runnable
@@ -802,7 +808,10 @@ class ApiClient(private val token: String) {
             val readNicks = if (used.isNotEmpty()) used else nicks
             val pname = deck.optString("player")
             val nameSim = readNicks.maxOfOrNull { TextUtil.nickSim(pname, it) } ?: 0.0
-            if (ok == false && nameSim < 0.9) {
+            val dClan = deck.optString("clan")
+            val wrongClan = shown >= 1000 && mode == "trophies" &&
+                (if (noClan) dClan.isNotBlank() else clans.isNotEmpty() && clans.none { TextUtil.clanSim(dClan, it) >= TextUtil.threshold(it, 0.6) })
+            if (ok == false && (nameSim < 0.9 || wrongClan)) {
                 val bad = tag
                 var d2: JSONObject? = null; var t2: String? = null
                 for (a in alts) {
@@ -811,7 +820,7 @@ class ApiClient(private val token: String) {
                     if (numberFits(shown, d.optJSONObject("stats")) != false) { d2 = d; t2 = a; break }
                 }
                 if (d2 != null) { deck = d2; tag = t2; verified = true }
-                else if (nameSim >= 0.75 && shown >= 1000) { deck.put("numMiss", true) }   // ник почти совпал, а число нет (возможно, выбран не тот режим): колоду показываем с пометкой
+                else if (nameSim >= 0.75 && shown >= 1000 && !wrongClan) { deck.put("numMiss", true) }   // ник почти совпал, а число нет (возможно, выбран не тот режим): колоду показываем с пометкой
                 else { numNote = Lang.t("d_numbad", shown); found = listOf(Choice(pname, deck.optString("clan"), tag ?: "", nameSim)); deck = null; tag = null }
             } else verified = ok == true
         }

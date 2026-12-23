@@ -624,7 +624,7 @@ class CaptureService : Service() {
         if (debugOn()) snapshot("конец ожидания ${System.currentTimeMillis() - began} мс")
         // страница так и не загрузилась, и ждали мы по-настоящему (а не обрезаны потолком поиска): сайт пока пропускаем
         if (!sawCf && searchLoaded == null && System.currentTimeMillis() - began >= 6_000L) siteDownUntil = System.currentTimeMillis() + SITE_DOWN_MS
-        siteWhy = if (sawCf) "проверка Cloudflare не прошла за ${waitMs / 1000} с" else if (searchLoaded == null) "страница не загрузилась за ${waitMs / 1000} с" else "страница загрузилась, но результат поиска не распознан"
+        siteWhy = if (sawCf) "проверка Cloudflare не прошла за ${(System.currentTimeMillis() - began) / 1000} с" else if (searchLoaded == null) "страница не загрузилась за ${(System.currentTimeMillis() - began) / 1000} с" else "страница загрузилась, но результат поиска не распознан"
         if (sawCf) {                           // проверка не прошла за отведённое время: недолго не пробуем снова
             cfWait = true; cfHit = true
             cfSkipUntil = System.currentTimeMillis() + 8_000
@@ -1056,6 +1056,7 @@ class CaptureService : Service() {
                             val arr = JSONArray()
                             for (ch in out.choices) arr.put(JSONObject().put("n", ch.name).put("c", ch.clan).put("t", ch.tag))
                             val ro = out.choices.all { it.roster }
+                            buzz()
                             push(JSONObject().put("status", "choose").put("nick", c.nicks[0]).put("choices", arr)
                                 .put("roster", ro).put("clan", if (ro) out.choices[0].clan else "").put("diag", out.diag).put("t", times))
                             return@Runnable
@@ -1069,7 +1070,7 @@ class CaptureService : Service() {
                 }
                 if (gen == retryGen && !destroyed) {
                     if (cfHit && System.currentTimeMillis() < rlUntil) push(JSONObject().put("status", "hint").put("msg", Lang.t("rl_msg", rlMinutes())).put("retry", false))
-                    else if (cfHit) push(JSONObject().put("status", "hint").put("cf", true).put("msg", Lang.t("cf_need", c.nicks[0])).put("retry", false))
+                    else if (cfHit) push(JSONObject().put("status", "hint").put("msg", Lang.t("cf_need", c.nicks[0])).put("retry", false))
                     else push(JSONObject().put("status", "notfound").put("nick", c.nicks[0]).put("clan", c.clans.firstOrNull() ?: "")
                         .put("noClan", c.noClan).put("retry", false))
                     sleepSearch()
@@ -1194,6 +1195,10 @@ class CaptureService : Service() {
                 tm.append("num2 ${System.currentTimeMillis() - tu1}; ")
             }
             var nicks = mergeCands(nickLists).filterNot { TextUtil.isNoClan(listOf(it)) }
+            // черта «|» после короткой приставки читается как I или l: «CPI ERNESTO» = «CP | ERNESTO»
+            nicks.firstOrNull()?.let { n0 ->
+                Regex("^([A-Z]{2,3})[Il] (.+)$").find(n0)?.let { m -> nicks = listOf(n0, m.groupValues[1] + " | " + m.groupValues[2]) + nicks.drop(1) }
+            }
             // в строке клана тег вместо названия («Клан: #8ROJOVPL»): ищем клан прямо по тегу
             val clanTag = if (noClan) null else TextUtil.extractClanTag(clanRaw)
             val clans = if (noClan || clanTag != null) emptyList() else clanTexts
@@ -1243,6 +1248,7 @@ class CaptureService : Service() {
                     val arr = JSONArray()
                     for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag))
                     val ro = out.choices.all { it.roster }
+                    buzz()
                     push(JSONObject().put("status", "choose").put("nick", nicks[0]).put("choices", arr)
                         .put("roster", ro).put("clan", if (ro) out.choices[0].clan else "")
                         .put("diag", out.diag).put("t", times))
@@ -1250,7 +1256,7 @@ class CaptureService : Service() {
                 // сайт просил проверку: это не «игрока нет», а «сайт временно недоступен»
                 cfHit -> {
                     if (System.currentTimeMillis() < rlUntil) push(JSONObject().put("status", "hint").put("msg", Lang.t("rl_msg", rlMinutes())).put("retry", false))
-                    else push(JSONObject().put("status", "hint").put("cf", true).put("msg", Lang.t("cf_need", nicks[0])).put("retry", true))
+                    else push(JSONObject().put("status", "hint").put("msg", Lang.t("cf_need", nicks[0])).put("retry", true))
                     lastCtx?.let { startRetry(it) }
                 }
                 else -> {
