@@ -830,7 +830,11 @@ class ApiClient(private val token: String) {
             nsim = (if (used.isNotEmpty()) used else nicks).maxOfOrNull { TextUtil.nickSim(pn, it) } ?: 0.0
             dbgNotes.add("сходство ника с найденным «$pn»: " + String.format(java.util.Locale.US, "%.2f", nsim) + if (verified) ", число подтвердило" else "")
             // Слабое сходство без подтверждения числом: это вероятнее тёзка из того же клана, показываем список «Кто это?»
-            if (!verified && nsim < TextUtil.threshold(nicks.firstOrNull() ?: "", 0.45)) {
+            // Число не спасает совсем непохожий ник (оно совпадает и у соклановцев). Разные цифры в никах (jaco04 и Jacop10) это разные игроки.
+            val readDigits = (nicks.firstOrNull() ?: "").filter { it.isDigit() }
+            val nameDigits = pn.filter { it.isDigit() }
+            val otherDigits = !verified && readDigits.length >= 2 && nameDigits.length >= 2 && readDigits != nameDigits
+            if (otherDigits || nsim < TextUtil.threshold(nicks.firstOrNull() ?: "", 0.45)) {
                 found = listOf(Choice(pn, deck.optString("clan"), tag ?: "", nsim)); deck = null; tag = null
             }
         }

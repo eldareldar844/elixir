@@ -1199,6 +1199,8 @@ class CaptureService : Service() {
                 if (clanR != null) { clanLists.add(clanR.candidates); clanRaw.addAll(clanR.raw); if (clanR.fast) fastClan = true; if (clanR.dbg == OCR_BLANK) clanBlank = true }
                 // два кадра с чем-то прочитанным хватает; третий нужен, только если пока ничего не прочитано
                 if (nickR.sure || same || (attempt >= 1 && nickLists.any { it.isNotEmpty() })) break
+                // чтение уже заняло много времени и хоть что-то есть: идём искать, следующий кадр не снимаем
+                if (System.currentTimeMillis() - t0 > 2_500L && nickLists.any { it.isNotEmpty() }) break
                 Thread.sleep(80)
             }
             // Клан есть, если прочитан осмысленный текст (и это не «Не в клане»). Значок решает, только когда текст не читается.

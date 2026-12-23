@@ -379,6 +379,9 @@ class Ocr(private val dir: File) {
         }
         val shortAgree = !nickLine && te != null && te.second >= 90 && TextUtil.core(te.first).length >= 2 && TextUtil.sim(lat, te.first) >= 0.9
         val latSure = latOk && ((TextUtil.core(lat).length >= 3 && (maskFirst.isBlank() || agree)) || shortAgree) && !partialLat && !padScript
+        // два независимых распознавателя (ML Kit и Paddle) совпали на латинице: остальные не нужны
+        val twoAgree = nickLine && latOk && !partialLat && !padScript && TextUtil.core(lat).length >= 3 &&
+            pd != null && pd.second >= 85 && TextUtil.sim(lat, pd.first) >= 0.9
         // Подозрение «латиница прочитала не всё», а кириллицы/арабского нет: достаточно быстрых ML Kit (иероглифы), Tesseract и Paddle не нужны
         val partialOnly = partialLat && !padScript
 
@@ -391,7 +394,7 @@ class Ocr(private val dir: File) {
             TextUtil.skeleton(pd.first) != TextUtil.skeleton(lat)) pd.first else null
         val dbgHead = "lat=[$lat] mask=[$maskT]" + (if (partialLat) " partial" else "") + (if (pd != null) " pad=[${pd.first}]/${pd.second}" else "") + (if (padF != null) " padwait${padWait}ms" else "") + (if (te != null) " tess=[${te.first}]/${te.second}" else "")
 
-        if (latSure && !full) {
+        if ((latSure || twoAgree) && !full) {
             big.recycle()
             val fastC = ArrayList<String>()
             // Строка клана: уверенное чтение Tesseract/Paddle с кириллицей или арабским берём всегда, даже если латинское чтение на него
@@ -492,7 +495,7 @@ class Ocr(private val dir: File) {
         if (chineseNeeded && paddleZh.ready()) jobs.add(job(4, paddleZh))
         val tX0 = el()
         val xr: List<XR> = if (jobs.isEmpty()) emptyList()
-            else try { extraPool.invokeAll(jobs, 3, TimeUnit.SECONDS).mapNotNull { f -> try { f.get() } catch (_: Throwable) { null } } } catch (_: Throwable) { emptyList() }
+            else try { extraPool.invokeAll(jobs, if (el() > 2_500L) 1_200L else 3_000L, TimeUnit.MILLISECONDS).mapNotNull { f -> try { f.get() } catch (_: Throwable) { null } } } catch (_: Throwable) { emptyList() }
         val tX1 = el()
 
         if (indicNeeded) {
