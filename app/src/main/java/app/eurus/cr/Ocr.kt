@@ -369,14 +369,15 @@ class Ocr(private val dir: File) {
         val pd = padF?.let { try { it.get(700L, TimeUnit.MILLISECONDS) } catch (_: Exception) { null } }
         val padWait = el() - tPad0
         // Букв на полоске заметно больше, чем прочитано («KIS｜蒸❤律师» читался как «KIS»): дочитываем хвост китайской моделью Paddle
-        if (nickLine && span != null && paddleZh.ready()) {
+        val tailSpan = span ?: inkSpan(strip)
+        if (tailSpan != null && paddleZh.ready()) {
             val seenLen = maxOf(TextUtil.core(lat).length, TextUtil.core(pd?.first ?: "").length)
-            if (seenLen >= 2 && (span[1] - span[0]) > span[2] * (seenLen * 1.2f + 3f)) {
-                val z = try { paddleZh.read(strip, true) } catch (_: Throwable) { null }
+            if (seenLen >= 2 && (tailSpan[1] - tailSpan[0]) > tailSpan[2] * (seenLen * 1.2f + 3f)) {
+                val z = try { paddleZh.read(strip, nickLine) } catch (_: Throwable) { null }
                 if (z != null && z.second >= 60 && cjkLen(z.first) >= 2) {
                     big.recycle()
                     val tc = listOf(z.first, pd?.first ?: "", lat).filter { it.isNotBlank() && TextUtil.plausible(it) }
-                    return Result(finish(tc, true, 5), tc, sure = true, fast = false,
+                    return Result(finish(tc, nickLine, 5), tc, sure = true, fast = false,
                         dbg = "lat=[$lat] mask=[$maskT] pad=[${pd?.first}]/${pd?.second} tail zhp=[${z.first}]/${z.second} ⏱${el()}ms")
                 }
             }

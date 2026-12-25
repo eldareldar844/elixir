@@ -558,10 +558,10 @@ class ApiClient(private val token: String) {
     // Число под строкой клана на экране совпадает с кубками игрока строго (без допуска): до 14000 кубков число то же, от 14000 до 14500
     // показывается кубки минус 14000, от 14500 до 15000 кубки минус 14500.
     // В игре после 14000 кубков число на экране идёт заново с 0 до 500, а API отдаёт таким игрокам ровно 14000 (проверено по логам):
-    // число меньше 500 подходит игроку с 14000 и больше, выбрать одного из них по числу нельзя, решает сходство ника.
+    // число до 500 включительно подходит игроку с 14000 и больше, выбрать одного из них по числу нельзя, решает сходство ника.
     private fun trophyFits(n: Int, t: Int): Boolean {
         if (t < 0) return false
-        if (n < 500 && t >= 14000) return true
+        if (n <= 500 && t >= 14000) return true
         val shownT = if (t < 14000) t else if (t < 14500) t - 14000 else t - 14500
         return shownT == n
     }
@@ -656,7 +656,7 @@ class ApiClient(private val token: String) {
                     diag.add(Lang.t("d_clan", c.take(14), hit.clans, hit.members))
                     if (hit.clans > 0) anyClans = true
                     // Число от 1000 уверенно выбирает игрока, но в первых 15 кланах его нет: у названия много однофамильцев, смотрим следующие (до 40)
-                    if (hit.tag == null && mode == "trophies" && shownNum?.let { it >= 1000 || it < 500 } == true && !cancelled) {
+                    if (hit.tag == null && mode == "trophies" && shownNum?.let { it >= 1000 || it <= 500 } == true && !cancelled) {
                         val big = (shownNum ?: 0) >= 1000   // такое число выбирает игрока точно: можно смотреть до 100 кланов
                         var seenClans = 0; var seenMembers = 0
                         for (part in clanCandidates(c, if (big) 100 else 40, true).drop(15).chunked(25)) {
@@ -752,9 +752,16 @@ class ApiClient(private val token: String) {
      * more: перечитанные другими распознавателями варианты ника (готовятся параллельно поиску). Если по основным вариантам
      * игрок не найден и время осталось, поиск повторяется с ними в том же вызове.
      */
-    fun lookup(nicks: List<String>, clans: List<String>, noClan: Boolean, clanTag: String?,
+    fun lookup(nicks: List<String>, clansRead: List<String>, noClan: Boolean, clanTag: String?,
                searchDeadline: Long, finalDeadline: Long, more: Future<Extra>?, shown: Int?,
                site: (List<String>, (List<SitePlayer>) -> Boolean) -> SiteOut?): Outcome {
+        // «099» это обрезанное «09999»: если другое прочтение начинается с первого и длиннее, ищем сначала по нему
+        val first = clansRead.firstOrNull() ?: ""
+        val fuller = clansRead.drop(1).firstOrNull { first.length >= 2 && it.length > first.length && it.startsWith(first) }
+        val ordered = if (fuller == null) clansRead else listOf(fuller) + clansRead.filter { it != fuller }
+        // «_» часто читается точкой или пропадает (Clash_UA): в конец списка добавляем варианты с подчёркиванием
+        val underscored = ordered.map { it.replace(Regex("(?<=\\p{L})[.](?=\\p{L})"), "_").replace(Regex("(?<=\\p{Ll})(?=\\p{Lu}{2})"), "_") }
+        val clans = (ordered + underscored).distinct()
         hardDeadline = finalDeadline
         cancelled = false
         shownNum = shown
@@ -834,7 +841,17 @@ class ApiClient(private val token: String) {
             val readDigits = (nicks.firstOrNull() ?: "").filter { it.isDigit() }
             val nameDigits = pn.filter { it.isDigit() }
             val otherDigits = !verified && readDigits.length >= 2 && nameDigits.length >= 2 && readDigits != nameDigits
-            if (otherDigits || nsim < TextUtil.threshold(nicks.firstOrNull() ?: "", 0.45)) {
+            // Числа на экране нет, проверить нечем: для латинского ника нужно сходство от 0.85 (Felal и fersito это 0.73).
+            // Исключение: прочитано начало ника целиком (Eat DaBis у Eat_Da_Biscuit).
+            val weak = !verified && shown == null && nsim < 0.85 &&
+                (nicks.firstOrNull() ?: "").any { it in 'a'..'z' || it in 'A'..'Z' } &&
+                nicks.none { n -> TextUtil.core(n).let { r -> r.length >= 5 && TextUtil.core(pn).startsWith(r) &&
+                    pn.count { it.isDigit() } <= n.count { it.isDigit() } } }
+            val main = nicks.firstOrNull() ?: ""
+            val otherScript = !verified && main.count { it in '\u0400'..'\u04FF' } >= 3 &&
+                pn.none { it in '\u0400'..'\u04FF' } && TextUtil.nickSim(pn, main) < 0.7
+            val scrap = TextUtil.core(pn).length <= 2 && TextUtil.core(pn) != TextUtil.core(main)
+            if (otherScript || scrap || weak || otherDigits || nsim < TextUtil.threshold(nicks.firstOrNull() ?: "", 0.45)) {
                 found = listOf(Choice(pn, deck.optString("clan"), tag ?: "", nsim)); deck = null; tag = null
             }
         }
@@ -847,8 +864,31 @@ class ApiClient(private val token: String) {
         val dg = ArrayList(diag)
         if (numNote != null) dg.add(numNote)
         if (tag != null && deck == null) dg.add(Lang.t("err_nobattles"))
-        val real = found.filter { !it.roster }.sortedByDescending { it.score }.distinctBy { it.tag }.take(4)
-        val uniq = if (real.isNotEmpty()) real else found.filter { it.roster }.distinctBy { it.tag }.take(12)
+        var real = found.filter { !it.roster }.sortedByDescending { it.score }.distinctBy { it.tag }
+        var roster = found.filter { it.roster }.distinctBy { it.tag }
+        // на экране «нет клана»: игроков с кланом убираем (если без клана никого нет, список остаётся как был)
+        if (noClan) {
+            fun free(l: List<Choice>) = l.filter { it.clan.isBlank() || it.clan == "—" || TextUtil.isNoClan(listOf(it.clan)) }.ifEmpty { l }
+            real = free(real); roster = free(roster)
+        }
+        // число на экране (кубки, медали или лига): убираем тех, у кого оно в профиле не подходит
+        if (deck == null && shown != null) {
+            fun byNumber(l: List<Choice>): List<Choice> {
+                val top = l.take(12)
+                val futs = top.map { c -> orch.submit(Callable<Boolean?> {
+                    try { numberFits(shown, parseStats(getOrNull("/players/${enc(c.tag)}"))) } catch (_: Exception) { null }
+                }) }
+                val end = System.currentTimeMillis() + 2_500L
+                val kept = top.filterIndexed { i, _ ->
+                    val fit = try { futs[i].get(maxOf(1L, end - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (_: Exception) { null }
+                    fit != false
+                }
+                for (f in futs) f.cancel(true)
+                return kept.ifEmpty { l }   // не подошёл никто: возможно, число прочитано неверно
+            }
+            if (real.isNotEmpty()) real = byNumber(real) else roster = byNumber(roster)
+        }
+        val uniq = if (real.isNotEmpty()) real.take(4) else roster.take(12)
         return Outcome(deck, if (deck != null) emptyList() else uniq, dg.joinToString(" · "), cf, used, tag != null && deck == null, incomplete)
     }
 }

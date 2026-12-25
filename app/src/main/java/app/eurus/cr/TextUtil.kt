@@ -454,7 +454,7 @@ object TextUtil {
     }
 
     // Вторая строка у игрока без клана. Русская проверена по скриншотам, остальные языки ловит значок (см. CaptureService.badgeEmpty).
-    private val NO_CLAN = listOf("не в клане", "no clan", "not in a clan")
+    private val NO_CLAN = listOf("не в клане", "no clan", "not in a clan", "pas de clan", "sin clan", "sem clã", "kein clan", "senza clan", "klansız", "tanpa klan", "bez klanu")
 
     fun isNoClan(texts: List<String>): Boolean =
         texts.any { t -> t.isNotBlank() && NO_CLAN.any { sim(t, it, false) >= 0.72 } }
