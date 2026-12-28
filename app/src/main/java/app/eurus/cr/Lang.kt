@@ -55,6 +55,8 @@ object Lang {
         "mode_note" to ("Выбери режим, в котором сейчас играешь: от него зависит, как проверяется число под кланом и какая колода показывается. Можно менять в любой момент, даже когда приложение запущено." to
             "Pick the mode you are playing right now: it decides how the number under the clan is checked and which deck is shown. You can change it any time, even while the app is running."),
         "cf_title" to ("Проверка RoyaleApi" to "RoyaleApi check"),
+        "d_showall" to ("Показать всех" to "Show all"),
+        "d_noinclan" to ("В клане не найден" to "Not found in this clan"),
         "d_maybe" to ("возможно, он" to "maybe him"),
         "cf_btn" to ("Пройти проверку RoyaleAPI" to "Pass the RoyaleAPI check"),
         "cf_close" to ("Закрыть" to "Close"),

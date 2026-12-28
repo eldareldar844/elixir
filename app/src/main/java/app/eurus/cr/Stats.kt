@@ -23,7 +23,8 @@ object Stats {
 
     private const val CHUNK = 10                       // столько же принимает воркер за один запрос
     private const val EVERY_MS = 2L * 3600_000L        // не реже, чем раз в 2 часа (при наличии новых данных)
-    private const val N = 2 + 6 + 10                   // s, f, 6 причин, 5 алфавитов x (поиски, найдено)
+    private const val N = 2 + 6 + 10 + 36              // s, f, 6 причин, 5 алфавитов x 2, 4 режима x (поиски, найдено, выбрано из списка, 6 причин)
+    private val MODE_KEYS = listOf("trophies", "league", "challenge", "tournament")
     private val lock = Any()
     @Volatile private var sending = false
     @Volatile private var lastTry = 0L              // не чаще раза в 2 минуты пытаемся отправить, если сеть плохая
@@ -58,7 +59,7 @@ object Stats {
      * Записывает результат поиска. searches/found: как раньше. reason: R_* или -1.
      * script: LAT..OTH или -1; тогда поиск и найденное засчитываются и в этот алфавит.
      */
-    fun report(ctx: Context, searches: Int, found: Int, reason: Int = -1, script: Int = -1) {
+    fun report(ctx: Context, searches: Int, found: Int, reason: Int = -1, script: Int = -1, mode: String = "") {
         if (!Access.required()) return
         if (searches == 0 && found == 0 && reason < 0) return
         val p = prefs(ctx)
@@ -69,6 +70,14 @@ object Stats {
             add(0, searches); add(1, found)
             if (reason in 0..5) add(2 + reason, 1)
             if (script in 0..4) { add(8 + script * 2, searches); add(9 + script * 2, found) }
+            val mi = MODE_KEYS.indexOf(mode)
+            if (mi >= 0) {
+                val base = 18 + mi * 9
+                // «ник не прочитан» и «нет кадра» приходят без поиска, но для режима это тоже поиск
+                add(base, if (searches == 0 && (reason == R_NN || reason == R_NR)) 1 else searches)
+                if (searches > 0) add(base + 1, found) else add(base + 2, found)
+                if (reason in 0..5) add(base + 3 + reason, 1)
+            }
             e.apply()
             // новые значения сразу видны при чтении из того же объекта настроек
             val now = System.currentTimeMillis()
@@ -120,7 +129,8 @@ object Stats {
         return try {
             val x = (2..7).joinToString(",") { c[it].toString() }
             val a = (8..17).joinToString(",") { c[it].toString() }
-            val body = "{\"d\":\"$id\",\"s\":${c[0]},\"f\":${c[1]},\"x\":[$x],\"a\":[$a]}"
+            val g = (18 until N).joinToString(",") { c[it].toString() }
+            val body = "{\"d\":\"$id\",\"s\":${c[0]},\"f\":${c[1]},\"x\":[$x],\"a\":[$a],\"g\":[$g]}"
             val con = URL(url).openConnection() as HttpURLConnection
             con.requestMethod = "POST"; con.connectTimeout = 6000; con.readTimeout = 6000; con.doOutput = true
             con.setRequestProperty("content-type", "application/json")

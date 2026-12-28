@@ -808,7 +808,7 @@ class CaptureService : Service() {
             val t1 = System.currentTimeMillis()
             val deck = freshApi().deck(tag)
             val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
-            if (deck != null) { Stats.report(this, 0, 1, -1, lastScript); buzz() }
+            if (deck != null) { Stats.report(this, 0, 1, -1, lastScript, mode = curMode()); buzz() }
             push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
             else JSONObject().put("status", "error").put("msg", Lang.t("err_nobattles")))
         } catch (e: Exception) {
@@ -952,7 +952,43 @@ class CaptureService : Service() {
     // Пустая строка = почти нет тёмных пикселей (у обоих текстов есть тёмная обводка). Выше полосы должен быть текст ника (не меньше 20% всех
     // тёмных пикселей), ниже текст клана (не меньше 15%). Если пустых строк нет (хвосты букв ника касаются клана), режем по самой «тонкой»
     // строке между ними. Если и её нет (например, тёмный фон), делим пополам, как раньше.
-    private fun splitRow(crop: Bitmap): Int {
+    private fun splitRow(crop: Bitmap): Int = keepNickWhole(crop, rawSplitRow(crop))
+
+    // Граница не должна резать буквы ника: если цветные буквы продолжаются ниже неё, опускаем границу под них
+    private fun keepNickWhole(crop: Bitmap, half: Int): Int {
+        val w = crop.width; val h = crop.height
+        if (h < 16 || w < 16 || half < 3 || half >= h - 3) return half
+        val px = IntArray(w * h)
+        crop.getPixels(px, 0, w, 0, 0, w, h)
+        fun mx(c: Int) = maxOf(c shr 16 and 255, c shr 8 and 255, c and 255)
+        fun mn(c: Int) = minOf(c shr 16 and 255, c shr 8 and 255, c and 255)
+        fun color(c: Int) = mx(c) >= 158 && (mx(c) - mn(c)) * 100 >= mx(c) * 38
+        fun white(c: Int) = mn(c) > 205
+        fun count(y: Int, test: (Int) -> Boolean): Int {
+            var n = 0
+            for (x in 3 until w - 3) {
+                val i = y * w + x
+                if (mx(px[i]) < 80 && (test(px[i - 2]) || test(px[i + 2]) || test(px[i - 3]) || test(px[i + 3]))) n++
+            }
+            return n
+        }
+        val row = IntArray(h) { count(it, ::color) }
+        if ((half - 3 until half).none { row[it] >= 4 } || (half until half + 3).none { row[it] >= 4 }) return half
+        var end = half; var gap = 0; var peak = 1; var y = half - 3
+        while (y < h && gap < 2) {
+            peak = maxOf(peak, row[y])
+            if (y >= half) {
+                if (row[y] >= 4 && row[y] * 5 >= peak) { end = y; gap = 0 } else gap++
+            }
+            y++
+        }
+        var cut = end + 3
+        val wh = IntArray(h) { count(it, ::white) }
+        for (j in half + 4 until minOf(cut, h)) if (wh[j] >= 8 && wh[j - 1] < 3 && wh[j - 2] < 3) { cut = j - 1; break }
+        return if (cut * 100 <= h * 76 && (cut - half) * 100 <= h * 35) cut else half
+    }
+
+    private fun rawSplitRow(crop: Bitmap): Int {
         val w = crop.width; val h = crop.height
         val fallback = (h / 2).coerceAtLeast(1)
         if (h < 16 || w < 16) return fallback
@@ -1080,10 +1116,10 @@ class CaptureService : Service() {
                         if (out.deck != null) { push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times)); buzz(); return@Runnable }
                         if (out.choices.isNotEmpty()) {
                             val arr = JSONArray()
-                            for (ch in out.choices) arr.put(JSONObject().put("n", ch.name).put("c", ch.clan).put("t", ch.tag).put("m", if (ch.maybe) Lang.t("d_maybe") else ""))
+                            for (ch in out.choices) arr.put(JSONObject().put("n", ch.name).put("c", ch.clan).put("t", ch.tag).put("m", if (ch.maybe) Lang.t("d_maybe") else "").put("h", ch.other))
                             val ro = out.choices.all { it.roster }
                             buzz()
-                            push(JSONObject().put("status", "choose").put("nick", c.nicks[0]).put("choices", arr)
+                            push(JSONObject().put("status", "choose").put("all", Lang.t("d_showall")).put("none", Lang.t("d_noinclan")).put("nick", c.nicks[0]).put("choices", arr)
                                 .put("roster", ro).put("clan", if (ro) out.choices[0].clan else "").put("diag", out.diag).put("t", times))
                             return@Runnable
                         }
@@ -1149,7 +1185,7 @@ class CaptureService : Service() {
                 val fr = grabStrips(needNum && shownNum == null)
                 if (fr == null) {
                     if (!gotFrame) {
-                        Stats.report(this, 0, 0, Stats.R_NR)
+                        Stats.report(this, 0, 0, Stats.R_NR, mode = curMode())
                         push(JSONObject().put("status", "error").put("msg", Lang.t("err_noframe")))
                         return
                     }
@@ -1238,7 +1274,7 @@ class CaptureService : Service() {
             val tOcr = System.currentTimeMillis() - t0
             val hint = if (ocr.tessReady()) "" else Lang.t("hint_tess")
             if (nicks.isEmpty()) {
-                Stats.report(this, 0, 0, Stats.R_NN)
+                Stats.report(this, 0, 0, Stats.R_NN, mode = curMode())
                 if (dbgOn) DebugLog.append(this, "${dbg}ник не прочитан\n\n")
                 push(JSONObject().put("status", "error").put("hint", hint)
                     .put("msg", Lang.t("err_nonick")))
@@ -1284,15 +1320,15 @@ class CaptureService : Service() {
                 cfHit -> if (cfWait) Stats.R_CT else Stats.R_CF
                 else -> Stats.R_NF
             }
-            Stats.report(this, 1, if (out.deck != null) 1 else 0, reason, script)
+            Stats.report(this, 1, if (out.deck != null) 1 else 0, reason, script, mode = curMode())
             when {
                 out.deck != null -> { push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times)); buzz() }
                 out.choices.isNotEmpty() -> {
                     val arr = JSONArray()
-                    for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag).put("m", if (c.maybe) Lang.t("d_maybe") else ""))
+                    for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag).put("m", if (c.maybe) Lang.t("d_maybe") else "").put("h", c.other))
                     val ro = out.choices.all { it.roster }
                     buzz()
-                    push(JSONObject().put("status", "choose").put("nick", nicks[0]).put("choices", arr)
+                    push(JSONObject().put("status", "choose").put("all", Lang.t("d_showall")).put("none", Lang.t("d_noinclan")).put("nick", nicks[0]).put("choices", arr)
                         .put("roster", ro).put("clan", if (ro) out.choices[0].clan else "")
                         .put("diag", out.diag).put("t", times))
                 }

@@ -59,7 +59,9 @@ async function stat(req, env) {
   const a = clampArr(b.a, 10);
   const hasX = !!x && x.some((n) => n);
   const hasA = !!a && a.some((n) => n);
-  if (!s && !f && !hasX && !hasA) return new Response("ok");
+  const g = clampArr(b.g, 36); // 4 режима x [поиски, найдено, выбрано из списка, 6 причин]
+  const hasG = !!g && g.some((n) => n);
+  if (!s && !f && !hasX && !hasA && !hasG) return new Response("ok");
   const key = "st:" + id;
   const today = dayNum();
   const { metadata } = await env.KV.getWithMetadata(key);
@@ -70,6 +72,11 @@ async function stat(req, env) {
   m.d[today] = [cur[0] + s, cur[1] + f];
   if (hasX) m.x[today] = Array.from({ length: 6 }, (_, i) => ((m.x[today] || [])[i] || 0) + x[i]);
   if (hasA) m.a[today] = (m.a[today] || new Array(10).fill(0)).map((v, i) => v + a[i]);
+  m.g = m.g || {};
+  if (hasG) m.g[today] = g.map((v, i) => ((m.g[today] || [])[i] || 0) + v);
+  delete m.a; delete m.x; // старая разбивка больше не показывается и место не занимает
+  m.a = {}; m.x = {};
+  for (const k of Object.keys(m.g)) if (today - Number(k) > 6) delete m.g[k];
   for (const k of Object.keys(m.d)) if (today - Number(k) > 30) delete m.d[k];
   for (const k of Object.keys(m.x)) if (today - Number(k) > 6) delete m.x[k];
   for (const k of Object.keys(m.a)) if (today - Number(k) > 6) delete m.a[k];
@@ -79,7 +86,8 @@ async function stat(req, env) {
   while (JSON.stringify(m).length > 950 && guard++ < 80) {
     if (Object.keys(m.a).length > 1) delete m.a[oldest(m.a)];
     else if (Object.keys(m.x).length > 1) delete m.x[oldest(m.x)];
-    else if (Object.keys(m.d).length > 1) delete m.d[oldest(m.d)];
+    else if (Object.keys(m.d).length > 8) delete m.d[oldest(m.d)];
+    else if (Object.keys(m.g).length > 1) delete m.g[oldest(m.g)];
     else break;
   }
   await env.KV.put(key, "1", { metadata: m });
@@ -88,61 +96,50 @@ async function stat(req, env) {
 
 async function statsText(env) {
   const today = dayNum();
-  const W = [1, 7, 30];
-  const act = { 1: 0, 7: 0, 30: 0 }, ss = { 1: 0, 7: 0, 30: 0 }, ff = { 1: 0, 7: 0, 30: 0 };
-  const XW = [1, 7];
-  const xs = { 1: [0, 0, 0, 0, 0, 0], 7: [0, 0, 0, 0, 0, 0] };
-  const as = { 1: new Array(10).fill(0), 7: new Array(10).fill(0) };
-  let users = 0, cursor;
+  const PERIODS = [["Сегодня", 1], ["За 7 дней", 7]];
+  const MODES = ["🏆 Игры в кубках", "🎖 Игры в лиге", "🧪 Игры в испытаниях", "⚔️ Игры на турнирах"];
+  const REASONS = ["сайт просил проверку", "игрок не найден или сайт не ответил", "показан список, никого не выбрали",
+    "ник не прочитан", "нет кадра экрана", "проверка не прошла за 20 с"];
+  const sum = PERIODS.map(() => new Array(36).fill(0));
+  const active = PERIODS.map(() => 0);
+  let installs = 0, cursor;
   do {
     const r = await env.KV.list({ prefix: "st:", cursor, limit: 1000 });
     for (const k of r.keys) {
       const m = k.metadata;
       if (!m || !m.d) continue;
-      users++;
-      for (const w of W) {
-        let a = false;
-        for (const [d, v] of Object.entries(m.d)) {
-          if (today - Number(d) < w) { ss[w] += v[0]; ff[w] += v[1]; a = true; }
-        }
-        if (a) act[w]++;
-      }
-      for (const w of XW) {
-        for (const [d, v] of Object.entries(m.x || {})) if (today - Number(d) < w) v.forEach((n, i) => { xs[w][i] += n; });
-        for (const [d, v] of Object.entries(m.a || {})) if (today - Number(d) < w) v.forEach((n, i) => { as[w][i] += n; });
-      }
+      installs++;
+      PERIODS.forEach(([, days], p) => {
+        if (Object.keys(m.d).some((d) => today - Number(d) < days)) active[p]++;
+        for (const [d, v] of Object.entries(m.g || {})) if (today - Number(d) < days) v.forEach((n, i) => { sum[p][i] += n; });
+      });
     }
     cursor = r.list_complete ? undefined : r.cursor;
   } while (cursor);
-  const pct = (a, b) => (b ? Math.round((a * 100) / b) + "%" : "—");
-  const row = (name, w) => `${name}: пользователей ${act[w]}, поисков ${ss[w]}, найдено ${ff[w]} (${pct(ff[w], ss[w])})`;
-  const tot = (w) => [0, 2, 4, 6, 8].reduce((n, i) => n + as[w][i], 0); // поиски версий 1.24+
-  const why = (name, w) => {
-    const x = xs[w], t = tot(w);
-    return `${name}: поисков ${t} · сайт просил проверку ${x[0]} (${pct(x[0], t)}) · проверка не прошла за 20 с ${x[5]} (${pct(x[5], t)}) · не найден ${x[1]} (${pct(x[1], t)}) · только варианты ${x[2]} (${pct(x[2], t)}) · ник не прочитан ${x[3]} · нет кадра ${x[4]}`;
+
+  // строка v: [поиски, найдено сразу, выбрано из списка, 6 причин]
+  const block = (title, v) => {
+    const all = v[0];
+    if (!all) return `${title}\nпоисков нет`;
+    const found = Math.min(all, v[1] + v[2]);
+    const why = v.slice(3);
+    why[2] = Math.max(0, why[2] - v[2]); // выбранные из списка уже в найденных
+    const lines = why.map((n, i) => (n ? `  • ${REASONS[i]}: ${n}` : "")).filter(Boolean);
+    const lost = all - found;
+    const other = lost - why.reduce((a, b) => a + b, 0);
+    if (other > 0) lines.push(`  • причина не записана: ${other}`);
+    return [title, `поисков: ${all}`, `найдено: ${found} (${Math.round((found * 100) / all)}%)`, `не найдено: ${lost}`, ...lines].join("\n");
   };
-  const names = ["латиница", "кириллица", "арабский", "азиатские", "прочие"];
-  const scripts = names.map((n, i) => {
-    const sN = as[7][i * 2], fN = as[7][i * 2 + 1];
-    return `${n}: поисков ${sN}, найдено ${fN} (${pct(fN, sN)})`;
+
+  const out = ["📊 Статистика eurus deck", `Всего установок: ${installs}`];
+  PERIODS.forEach(([name], p) => {
+    const rows = MODES.map((_, i) => sum[p].slice(i * 9, i * 9 + 9));
+    const total = rows.reduce((a, r) => a.map((x, i) => x + r[i]), new Array(9).fill(0));
+    out.push("", `━━ ${name} · пользователей: ${active[p]} ━━`);
+    MODES.forEach((title, i) => out.push("", block(title, rows[i])));
+    out.push("", block("📌 Общее", total));
   });
-  return [
-    "📊 Статистика eurus deck",
-    `Всего установок со статистикой: ${users}`,
-    "",
-    row("За сегодня", 1),
-    row("За 7 дней", 7),
-    row("За 30 дней", 30),
-    "",
-    "Причины неудач (версии 1.24 и новее):",
-    why("Сегодня", 1),
-    why("7 дней", 7),
-    "",
-    "По алфавиту ника, 7 дней (1.24 и новее):",
-    ...scripts,
-    "",
-    "Считаются только версии 1.22 и новее. Сутки по Москве. Один пользователь = одна установка (телефон).",
-  ].join("\n");
+  return out.join("\n");
 }
 
 // Ссылка t.me/БОТ?start=download отдаёт только последний загруженный APK (новый файл заменяет старый)
