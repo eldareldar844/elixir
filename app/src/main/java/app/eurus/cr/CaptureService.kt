@@ -1080,7 +1080,7 @@ class CaptureService : Service() {
                         if (out.deck != null) { push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times)); buzz(); return@Runnable }
                         if (out.choices.isNotEmpty()) {
                             val arr = JSONArray()
-                            for (ch in out.choices) arr.put(JSONObject().put("n", ch.name).put("c", ch.clan).put("t", ch.tag))
+                            for (ch in out.choices) arr.put(JSONObject().put("n", ch.name).put("c", ch.clan).put("t", ch.tag).put("m", if (ch.maybe) Lang.t("d_maybe") else ""))
                             val ro = out.choices.all { it.roster }
                             buzz()
                             push(JSONObject().put("status", "choose").put("nick", c.nicks[0]).put("choices", arr)
@@ -1259,7 +1259,17 @@ class CaptureService : Service() {
             val doClan = !noClan && clanTag == null && !clanBlank && (fastClan || clans.isEmpty())
             val moreF = if (fastNick || doClan) ioPool.submit(java.util.concurrent.Callable<ApiClient.Extra> { rereadAll(nicksNow, clansNow, fastNick, doClan) }) else null
             val tl0 = System.currentTimeMillis()
-            val out = freshApi().also { runApi = it; it.rawClans = clanRaw.toList() }.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF, shownNum) { q, ok -> siteSearch(q, ok) }
+            var out = freshApi().also { runApi = it; it.rawClans = clanRaw.toList() }.lookup(nicks, clans, noClan, clanTag, sd, sd + 2_000L, moreF, shownNum) { q, ok -> siteSearch(q, ok) }
+            // перед отказом по слабому сходству читаем ник ещё раз с нового кадра
+            if (out.deck == null && out.choices.any { it.maybe } && (moreF == null || moreF.isDone)) {
+                val again = try { rereadAll(nicks, clans, true, false).nicks } catch (_: Exception) { emptyList<String>() }
+                if (again.isNotEmpty()) {
+                    val sd2 = System.currentTimeMillis() + 5_000L
+                    searchDeadline = sd2
+                    val second = freshApi().also { runApi = it; it.rawClans = clanRaw.toList() }.lookup((again + nicks).distinct(), clans, noClan, clanTag, sd2, sd2 + 2_000L, null, shownNum) { q, ok -> siteSearch(q, ok) }
+                    if (second.deck != null) out = second
+                }
+            }
             tm.append("lookup ${System.currentTimeMillis() - tl0}")
             lastTm = tm.toString()
             moreF?.cancel(false)
@@ -1279,7 +1289,7 @@ class CaptureService : Service() {
                 out.deck != null -> { push(JSONObject().put("status", "ok").put("deck", out.deck).put("t", times)); buzz() }
                 out.choices.isNotEmpty() -> {
                     val arr = JSONArray()
-                    for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag))
+                    for (c in out.choices) arr.put(JSONObject().put("n", c.name).put("c", c.clan).put("t", c.tag).put("m", if (c.maybe) Lang.t("d_maybe") else ""))
                     val ro = out.choices.all { it.roster }
                     buzz()
                     push(JSONObject().put("status", "choose").put("nick", nicks[0]).put("choices", arr)

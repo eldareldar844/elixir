@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit
 class ApiClient(private val token: String) {
     /** Вариант на выбор, если уверенного совпадения нет. */
     // roster = участник клана из списка «кто из них?» (ник не прочитан), а не вариант по сходству имени
-    class Choice(val name: String, val clan: String, val tag: String, val score: Double, val roster: Boolean = false)
+    class Choice(val name: String, val clan: String, val tag: String, val score: Double, val roster: Boolean = false, val maybe: Boolean = false)
     /** deck != null: игрок найден. Иначе choices (до 4 вариантов) и diag (что происходило при поиске). */
     /** Варианты ника и клана, прочитанные заново всеми распознавателями (готовятся параллельно первому поиску). */
     class Extra(val nicks: List<String>, val clans: List<String>)
@@ -851,8 +851,17 @@ class ApiClient(private val token: String) {
             val otherScript = !verified && main.count { it in '\u0400'..'\u04FF' } >= 3 &&
                 pn.none { it in '\u0400'..'\u04FF' } && TextUtil.nickSim(pn, main) < 0.7
             val scrap = TextUtil.core(pn).length <= 2 && TextUtil.core(pn) != TextUtil.core(main)
-            if (otherScript || scrap || weak || otherDigits || nsim < TextUtil.threshold(nicks.firstOrNull() ?: "", 0.45)) {
-                found = listOf(Choice(pn, deck.optString("clan"), tag ?: "", nsim)); deck = null; tag = null
+            // число не подтвердило игрока: нужно сходство не меньше 0.75
+            val unsure = !verified && nsim < TextUtil.threshold(main, 0.75)
+            // первые слова ника совпали, а вторые совсем разные (Papi Ares и Papi Yeison): это другой игрок даже при совпавшем числе
+            fun words(s: String) = s.split(Regex("[\\s_]+")).map { TextUtil.core(it) }.filter { it.length >= 3 }
+            val foundWords = words(pn)
+            val pairs = nicks.map { words(it) }.filter { it.size >= 2 }
+            val otherWord = foundWords.size >= 2 && pairs.isNotEmpty() &&
+                pairs.all { TextUtil.sim(it[0], foundWords[0]) >= 0.7 && TextUtil.sim(it[1], foundWords[1]) < 0.5 }
+            val foreign = otherWord || otherScript || scrap || otherDigits || nsim < TextUtil.threshold(main, 0.45)
+            if (foreign || weak || unsure) {
+                found = listOf(Choice(pn, deck.optString("clan"), tag ?: "", nsim, maybe = !foreign)); deck = null; tag = null
             }
         }
         if (deck != null && tag != null && ckey.isNotEmpty() && (shown == null || verified) && (verified || nsim >= 0.6)) {
@@ -888,6 +897,10 @@ class ApiClient(private val token: String) {
             }
             if (real.isNotEmpty()) real = byNumber(real) else roster = byNumber(roster)
         }
+        // совсем непохожие ники в список не попадают (сомнительный, «возможно, он», остаётся и стоит первым)
+        val readNicks = nicks + used
+        real = real.filter { c -> c.maybe || readNicks.any { TextUtil.nickSim(c.name, it) >= TextUtil.threshold(it, 0.45) } }
+            .sortedByDescending { it.maybe }
         val uniq = if (real.isNotEmpty()) real.take(4) else roster.take(12)
         return Outcome(deck, if (deck != null) emptyList() else uniq, dg.joinToString(" · "), cf, used, tag != null && deck == null, incomplete)
     }
