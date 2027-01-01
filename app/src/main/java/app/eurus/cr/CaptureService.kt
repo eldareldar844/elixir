@@ -956,6 +956,22 @@ class CaptureService : Service() {
     // строке между ними. Если и её нет (например, тёмный фон), делим пополам, как раньше.
     // Буквы в игре белые или цветные с чёрной обводкой. Нет тёмных пикселей рядом со светлыми: это пустой фон
     @Volatile private var lastCrop: Bitmap? = null
+    private val latinQuick by lazy {
+        com.google.mlkit.vision.text.TextRecognition.getClient(com.google.mlkit.vision.text.latin.TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    // Быстрое чтение латиницы: true, если строка прочитана уверенно и целиком латиницей
+    private fun quickLatin(strip: Bitmap): Boolean {
+        if (!Access.required()) return true   // без сервера Gemini недоступен: обычный путь
+        return try {
+            val big = Bitmap.createScaledBitmap(strip, strip.width * 3, strip.height * 3, true)
+            val text = com.google.android.gms.tasks.Tasks.await(
+                latinQuick.process(com.google.mlkit.vision.common.InputImage.fromBitmap(big, 0)), 1_500L, TimeUnit.MILLISECONDS)
+            val line = text.textBlocks.flatMap { it.lines }.maxByOrNull { it.text.length } ?: return false
+            line.confidence >= 0.7f && line.text.count { it in 'a'..'z' || it in 'A'..'Z' } >= 3 &&
+                line.text.all { it.code < 0x250 }
+        } catch (_: Exception) { false }
+    }
 
     // Трудный ник читает Gemini через наш Worker: уходит только полоска с ником и кланом. Лимит на телефон считает сервер
     private fun cloudRead(): Pair<String, String>? {
@@ -1217,8 +1233,25 @@ class CaptureService : Service() {
             val tm = StringBuilder()    // время этапов для debug.txt
             val dbgOn = getSharedPreferences("eurus", MODE_PRIVATE).let { it.getBoolean("dev", false) && it.getBoolean("debug", false) }
             val dbg = StringBuilder()
-            // До трёх кадров: следующий берём, только если ник прочитан неуверенно
-            for (attempt in 0 until 3) {
+        // Сначала быстрая латиница. Если она не уверена, сразу Gemini; долгие модели остаются запасными (Gemini не ответил)
+        var cloudDone = false
+        grabStrips(needNum)?.let { fr ->
+            if (!quickLatin(fr.nick)) cloudRead()?.let { (gNick, gClan) ->
+                cloudDone = true; gotFrame = true; noBadge = fr.noBadge
+                nickLists.add(listOf(gNick))
+                if (gClan.isNotEmpty()) { clanLists.add(listOf(gClan)); clanRaw.add(gClan) }
+                if (needNum) shownNum = fr.num?.let { try { ocr.readNumber(it) } catch (_: Throwable) { null } }
+                if (dbgOn) {
+                    val at = java.text.SimpleDateFormat("HH-mm-ss", java.util.Locale.US).format(java.util.Date(t0))
+                    DebugLog.saveImage(this, fr.nick, "${at}_nick.png"); DebugLog.saveImage(this, fr.clan, "${at}_clan.png")
+                    dbg.append("фото: ${at}_nick.png, ${at}_clan.png\nник сразу от gemini\n")
+                }
+                tm.append("gemini ${System.currentTimeMillis() - t0}; ")
+            }
+            fr.num?.recycle(); fr.nick.recycle(); fr.clan.recycle()
+        }
+        // До трёх кадров: следующий берём, только если ник прочитан неуверенно
+        if (!cloudDone) for (attempt in 0 until 3) {
                 val tg0 = System.currentTimeMillis()
                 val fr = grabStrips(needNum && shownNum == null)
                 if (fr == null) {
@@ -1311,7 +1344,7 @@ class CaptureService : Service() {
             val clans = if (noClan || clanTag != null) emptyList() else clanTexts
             val tOcr = System.currentTimeMillis() - t0
             val hint = if (ocr.tessReady()) "" else Lang.t("hint_tess")
-            if (nicks.isEmpty()) cloudRead()?.let { nicks = listOf(it.first) }
+            if (nicks.isEmpty() && !cloudDone) cloudRead()?.let { nicks = listOf(it.first) }
             if (nicks.isEmpty()) {
                 Stats.report(this, 0, 0, Stats.R_NN, mode = curMode())
                 if (dbgOn) DebugLog.append(this, "${dbg}ник не прочитан\n\n")
@@ -1347,7 +1380,7 @@ class CaptureService : Service() {
             }
             // колоды нет и это не просто тёзки с точно таким ником: перечитываем ник через Gemini и ищем ещё раз
         val exact = out.choices.any { !it.maybe && TextUtil.core(it.name).isNotEmpty() && TextUtil.core(it.name) == TextUtil.core(nicks[0]) }
-        if (out.deck == null && !exact) cloudRead()?.let { (gNick, gClan) ->
+        if (out.deck == null && !exact && !cloudDone) cloudRead()?.let { (gNick, gClan) ->
             val free = noClan || (gClan.isNotEmpty() && TextUtil.isNoClan(listOf(gClan)))
             val gClans = if (free) emptyList<String>() else (listOf(gClan).filter { it.isNotEmpty() } + clans).distinct()
             if (gNick != nicks[0] || gClans.firstOrNull() != clans.firstOrNull()) {
