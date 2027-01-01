@@ -482,7 +482,7 @@ class CaptureService : Service() {
     private fun buzz() {
         try {
             if (!getSharedPreferences("eurus", MODE_PRIVATE).getBoolean("vibrate", true)) return
-            val eff = VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE)
+            val eff = VibrationEffect.createWaveform(longArrayOf(0, 180, 100, 180), -1)
             val v: Vibrator? = if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java)?.defaultVibrator
                 else getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
             if (v == null || !v.hasVibrator()) return
@@ -734,7 +734,7 @@ class CaptureService : Service() {
         if (all.isEmpty()) return null
         if (System.currentTimeMillis() < cfSkipUntil) { cfHit = true; return null } // сайт просил проверку: не ждём впустую
         if (System.currentTimeMillis() >= searchDeadline) return null
-        if (System.currentTimeMillis() < siteDownUntil) { siteWhy = "сайт недавно не загружался, пропущен"; trace(siteWhy); return null }
+        if (System.currentTimeMillis() < siteDownUntil) { siteWhy = "сайт не отвечает: нажми «Пройти проверку RoyaleAPI» в приложении"; trace(siteWhy); return null }
         val queries = takeBudget(all)
         if (queries.isEmpty()) { siteWhy = "лимит запросов к сайту, пауза до минуты"; trace(siteWhy); return null }
         directSearch(queries, confident)?.let { return it }
@@ -808,7 +808,7 @@ class CaptureService : Service() {
             val t1 = System.currentTimeMillis()
             val deck = freshApi().deck(tag)
             val times = JSONObject().put("ocr", 0).put("find", System.currentTimeMillis() - t1)
-            if (deck != null) { Stats.report(this, 0, 1, -1, lastScript, mode = curMode()); buzz() }
+            if (deck != null) { freshApi().remember(tag); Stats.report(this, 0, 1, -1, lastScript, mode = curMode()); buzz() }
             push(if (deck != null) JSONObject().put("status", "ok").put("deck", deck).put("t", times)
             else JSONObject().put("status", "error").put("msg", Lang.t("err_nobattles")))
         } catch (e: Exception) {
@@ -942,8 +942,10 @@ class CaptureService : Service() {
         bmp.recycle()
         // Верхняя половина области = ник, нижняя = клан («Не в клане» у игрока без клана)
         val half = splitRow(crop).coerceIn(1, maxOf(1, crop.height - 1))
+        lastCrop = crop.copy(Bitmap.Config.ARGB_8888, false)   // для запасного чтения через сервер
         val nickStrip = Bitmap.createBitmap(crop, 0, 0, crop.width, half)
-        val clanStrip = Bitmap.createBitmap(crop, 0, half, crop.width, (crop.height - half).coerceAtLeast(1))
+        var clanStrip = Bitmap.createBitmap(crop, 0, half, crop.width, (crop.height - half).coerceAtLeast(1))
+        if (!hasLetters(clanStrip)) clanStrip = Bitmap.createBitmap(clanStrip.width, clanStrip.height, Bitmap.Config.ARGB_8888)
         crop.recycle()
         return Frame(nickStrip, clanStrip, noBadge, num)
     }
@@ -952,6 +954,42 @@ class CaptureService : Service() {
     // Пустая строка = почти нет тёмных пикселей (у обоих текстов есть тёмная обводка). Выше полосы должен быть текст ника (не меньше 20% всех
     // тёмных пикселей), ниже текст клана (не меньше 15%). Если пустых строк нет (хвосты букв ника касаются клана), режем по самой «тонкой»
     // строке между ними. Если и её нет (например, тёмный фон), делим пополам, как раньше.
+    // Буквы в игре белые или цветные с чёрной обводкой. Нет тёмных пикселей рядом со светлыми: это пустой фон
+    @Volatile private var lastCrop: Bitmap? = null
+
+    // Трудный ник читает Gemini через наш Worker: уходит только полоска с ником и кланом. Лимит на телефон считает сервер
+    private fun cloudRead(): Pair<String, String>? {
+        val img = lastCrop ?: return null
+        if (!Access.required()) return null
+        return try {
+            val bytes = java.io.ByteArrayOutputStream().also { img.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+            val url = Config.SUB_API.trimEnd('/') + "/ocr?d=" + Access.deviceId(this)
+            val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            c.connectTimeout = 3000; c.readTimeout = 6000
+            c.requestMethod = "POST"; c.doOutput = true
+            c.setRequestProperty("Content-Type", "image/png")
+            c.outputStream.use { it.write(bytes) }
+            val o = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+            c.disconnect()
+            val nick = o.optString("nick").trim()
+            DebugLog.append(this, "gemini: nick=[$nick] clan=[${o.optString("clan")}] ${o.optString("error")}\n")
+            if (nick.isEmpty()) null else nick to o.optString("clan").trim()
+        } catch (e: Exception) { DebugLog.append(this, "gemini: ${e.message}\n"); null }
+    }
+
+    private fun hasLetters(b: Bitmap): Boolean {
+        val w = b.width; val h = b.height
+        val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h)
+        fun mx(c: Int) = maxOf(c shr 16 and 255, c shr 8 and 255, c and 255)
+        fun light(c: Int) = minOf(c shr 16 and 255, c shr 8 and 255, c and 255) > 170
+        var n = 0
+        for (y in 0 until h) for (x in 3 until w - 3) {
+            val i = y * w + x
+            if (mx(px[i]) < 80 && (light(px[i - 2]) || light(px[i + 2]) || light(px[i - 3]) || light(px[i + 3]))) if (++n >= 12) return true
+        }
+        return false
+    }
+
     private fun splitRow(crop: Bitmap): Int = keepNickWhole(crop, rawSplitRow(crop))
 
     // Граница не должна резать буквы ника: если цветные буквы продолжаются ниже неё, опускаем границу под них
@@ -1273,6 +1311,7 @@ class CaptureService : Service() {
             val clans = if (noClan || clanTag != null) emptyList() else clanTexts
             val tOcr = System.currentTimeMillis() - t0
             val hint = if (ocr.tessReady()) "" else Lang.t("hint_tess")
+            if (nicks.isEmpty()) cloudRead()?.let { nicks = listOf(it.first) }
             if (nicks.isEmpty()) {
                 Stats.report(this, 0, 0, Stats.R_NN, mode = curMode())
                 if (dbgOn) DebugLog.append(this, "${dbg}ник не прочитан\n\n")
@@ -1306,7 +1345,19 @@ class CaptureService : Service() {
                     if (second.deck != null) out = second
                 }
             }
-            tm.append("lookup ${System.currentTimeMillis() - tl0}")
+            // колоды нет и это не просто тёзки с точно таким ником: перечитываем ник через Gemini и ищем ещё раз
+        val exact = out.choices.any { !it.maybe && TextUtil.core(it.name).isNotEmpty() && TextUtil.core(it.name) == TextUtil.core(nicks[0]) }
+        if (out.deck == null && !exact) cloudRead()?.let { (gNick, gClan) ->
+            val free = noClan || (gClan.isNotEmpty() && TextUtil.isNoClan(listOf(gClan)))
+            val gClans = if (free) emptyList<String>() else (listOf(gClan).filter { it.isNotEmpty() } + clans).distinct()
+            if (gNick != nicks[0] || gClans.firstOrNull() != clans.firstOrNull()) {
+                val sd3 = System.currentTimeMillis() + 6_000L
+                searchDeadline = sd3
+                val third = freshApi().also { runApi = it; it.rawClans = clanRaw.toList() }.lookup((listOf(gNick) + nicks).distinct(), gClans, free, clanTag, sd3, sd3 + 2_000L, null, shownNum) { q, ok -> siteSearch(q, ok) }
+                if (third.deck != null || (out.choices.isEmpty() && third.choices.isNotEmpty())) out = third
+            }
+        }
+        tm.append("lookup ${System.currentTimeMillis() - tl0}")
             lastTm = tm.toString()
             moreF?.cancel(false)
             if (out.nicksUsed.isNotEmpty()) nicks = out.nicksUsed

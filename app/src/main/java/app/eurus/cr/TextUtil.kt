@@ -354,7 +354,7 @@ object TextUtil {
         for (c in list) {
             val k = core(c)
             if (k.length < 3) continue
-            if (k.length >= 6 && k.count { it.isDigit() } * 100 > k.length * 45) continue
+            if (k.length >= 6 && k.count { it.isDigit() } * 100 > k.length * 45 && !c.trim().matches(Regex("\\d+\\s*[xX×]\\s*\\d+"))) continue
             if (!plausible(c)) continue
             if (out.any { sim(it, c) >= 0.96 }) continue   // варианты чтения («German» и «Cerman») оставляем оба: по каждому ищем клан
             out.add(c)
@@ -454,7 +454,7 @@ object TextUtil {
     }
 
     // Вторая строка у игрока без клана. Русская проверена по скриншотам, остальные языки ловит значок (см. CaptureService.badgeEmpty).
-    private val NO_CLAN = listOf("не в клане", "no clan", "not in a clan", "pas de clan", "sin clan", "sem clã", "kein clan", "senza clan", "klansız", "tanpa klan", "bez klanu")
+    private val NO_CLAN = listOf("не в клане", "no clan", "not in a clan", "pas de clan", "sin clan", "sem clã", "kein clan", "senza clan", "klansız", "tanpa klan", "bez klanu", "클랜 없음", "クランなし", "无部落", "沒有部落")
 
     fun isNoClan(texts: List<String>): Boolean =
         texts.any { t -> t.isNotBlank() && NO_CLAN.any { sim(t, it, false) >= 0.72 } }

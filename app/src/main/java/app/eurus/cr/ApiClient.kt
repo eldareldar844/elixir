@@ -190,6 +190,21 @@ class ApiClient(private val token: String) {
     }
 
     // Участники найденных кланов проверяются параллельно; как только есть уверенное совпадение, остальных не ждём
+    @Volatile private var looseTag: String? = null   // игрок, найденный в клане мягким сравнением
+
+    // Ник прочитан с искажениями (LOO0 вместо LOOOO, без иероглифов): годится, только если в клане такой один
+    private fun looseSame(name: String, read: String): Boolean {
+        val full = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC).lowercase()
+        fun key(s: String) = s.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }
+            .map { if (it == 'o') '0' else if (it == 'i' || it == 'l') '1' else it }.joinToString("")
+        fun squeeze(s: String) = s.fold("") { acc, c -> if (acc.lastOrNull() == c) acc else acc + c }
+        val a = key(full); val b = key(java.text.Normalizer.normalize(read, java.text.Normalizer.Form.NFKC))
+        if (a.length < 4 || b.length < 4) return false
+        if (a == b || (squeeze(a) == squeeze(b) && kotlin.math.abs(a.length - b.length) <= 1)) return true
+        val otherLetters = full.any { it.isLetter() && it.code > 0x2E7F }
+        return otherLetters && (a.contains(b) || (b.length >= 7 && a.startsWith(b.take(3)) && a.endsWith(b.takeLast(4))))
+    }
+
     private fun scanClans(nicks: List<String>, clans: List<ClanRef>): ClanHit {
         if (clans.isEmpty()) return ClanHit(null, emptyList(), 0, 0)
         val cs = ExecutorCompletionService<List<Mem>>(pool)
@@ -239,6 +254,10 @@ class ApiClient(private val token: String) {
         }
         dbgNotes.add("кланы (${clans.size}): " + clans.take(6).joinToString { it.name.take(14) } + ", участников $members")
         for (f in futs) f.cancel(true) // уверенное совпадение найдено: оставшиеся кланы не проверяем
+        if (bestTag == null) {
+            val close = rosterAll.filter { m -> nicks.any { looseSame(m.name, it) } }.distinctBy { it.tag }
+            if (close.size == 1) { bestTag = close[0].tag; looseTag = bestTag; dbgNotes.add("в клане по похожему нику: ${close[0].name}") }
+        }
         val e0 = err
         if (bestTag == null && members == 0 && e0 != null) throw RuntimeException(e0.cause?.message ?: e0.message ?: Lang.t("e_api"))
         // Число на экране: среди участников уверенно найденных кланов отбираем тех, у кого кубки дают именно это число.
@@ -481,6 +500,7 @@ class ApiClient(private val token: String) {
         private val orch = Executors.newCachedThreadPool()
         private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
         private val tagCache = ConcurrentHashMap<String, String>()
+        @Volatile private var lastKey = ""   // ник+клан последнего поиска
         private val dbgNotes = java.util.Collections.synchronizedList(ArrayList<String>())
         /** Максимальный уровень карты в игре (с ноября 2025 это 16). */
         const val LEVEL_CAP = 16
@@ -752,12 +772,24 @@ class ApiClient(private val token: String) {
      * more: перечитанные другими распознавателями варианты ника (готовятся параллельно поиску). Если по основным вариантам
      * игрок не найден и время осталось, поиск повторяется с ними в том же вызове.
      */
-    fun lookup(nicks: List<String>, clansRead: List<String>, noClan: Boolean, clanTag: String?,
+    fun remember(tag: String) { if (lastKey.isNotEmpty() && tag.isNotEmpty()) tagCache[lastKey] = tag }
+
+    fun lookup(nicksRead: List<String>, clansRead: List<String>, noClan: Boolean, clanTag: String?,
                searchDeadline: Long, finalDeadline: Long, more: Future<Extra>?, shown: Int?,
                site: (List<String>, (List<SitePlayer>) -> Boolean) -> SiteOut?): Outcome {
+        // значки вокруг ника читаются буквой (♡JORGE -> VJORGE), а буквы вразрядку (L O O O O) надо склеить
+        val cleaned = nicksRead.flatMap { n ->
+            val t = n.trim().trim { !it.isLetterOrDigit() }
+            listOfNotNull(
+                t.replace(" ", "").takeIf { Regex("(\\S )+\\S").matches(t) && t.length >= 5 },
+                Regex("^[oOvV] ?(?=\\p{Lu}{3})").find(t)?.let { t.substring(it.value.length) },
+                t.takeIf { it != n && it.length >= 3 })
+        }
+        val nicks = (nicksRead + cleaned).filter { it.isNotBlank() }.distinct()
         // «099» это обрезанное «09999»: если другое прочтение начинается с первого и длиннее, ищем сначала по нему
         val first = clansRead.firstOrNull() ?: ""
-        val fuller = clansRead.drop(1).firstOrNull { first.length >= 2 && it.length > first.length && it.startsWith(first) }
+        val fuller = clansRead.drop(1).firstOrNull { first.length >= 2 && it.length > first.length &&
+            (it.startsWith(first) || (it.endsWith(first) && it.dropLast(first.length).trim().let { p -> p.isNotEmpty() && p.all { ch -> ch.isDigit() } })) }
         val ordered = if (fuller == null) clansRead else listOf(fuller) + clansRead.filter { it != fuller }
         // «_» часто читается точкой или пропадает (Clash_UA): в конец списка добавляем варианты с подчёркиванием
         val underscored = ordered.map { it.replace(Regex("(?<=\\p{L})[.](?=\\p{L})"), "_").replace(Regex("(?<=\\p{Ll})(?=\\p{Lu}{2})"), "_") }
@@ -766,6 +798,7 @@ class ApiClient(private val token: String) {
         cancelled = false
         shownNum = shown
         val ckey = cacheKey(nicks, clans)
+        lastKey = ckey
         if (ckey.isNotEmpty()) tagCache[ckey]?.let { t ->
             val d = try { lastDeck(t) } catch (_: Exception) { null }
             if (d != null && (shown == null || numberFits(shown, d.optJSONObject("stats")) != false)) return Outcome(d, emptyList(), Lang.t("d_mem"))
@@ -876,10 +909,18 @@ class ApiClient(private val token: String) {
             val foundMarks = marks(pn)
             val otherMarks = !verified && foundMarks.isNotEmpty() &&
                 nicks.any { val m = marks(it); m.size >= 2 && m.intersect(foundMarks).isEmpty() }
-            if (!hasBothParts(pn)) {
+            val fromClan = tag != null && tag == looseTag
+            val deckClan = deck.optString("clan")
+            val otherClan = !verified && !noClan && !fromClan &&
+                (clans.firstOrNull() ?: "").count { it in 'a'..'z' || it in 'A'..'Z' || it.isDigit() } >= 4 &&
+                clans.none { TextUtil.clanSim(deckClan, it) >= TextUtil.threshold(it, 0.5) }
+            if (fromClan) {
+                // найден в клане с экрана: сходство ника здесь не проверяем
+            } else if (!hasBothParts(pn)) {
                 found = emptyList(); deck = null; tag = null
-            } else if (foreign || weak || unsure || otherMarks) {
-                found = listOf(Choice(pn, deck.optString("clan"), tag ?: "", nsim, maybe = !foreign)); deck = null; tag = null
+            } else if (foreign || weak || unsure || otherMarks || otherClan) {
+                found = if (!foreign && nsim >= 0.7) listOf(Choice(pn, deck.optString("clan"), tag ?: "", nsim, maybe = true)) else emptyList()
+                deck = null; tag = null
             }
         }
         if (deck != null && tag != null && ckey.isNotEmpty() && (shown == null || verified) && (verified || nsim >= 0.6)) {
@@ -891,6 +932,12 @@ class ApiClient(private val token: String) {
         val dg = ArrayList(diag)
         if (numNote != null) dg.add(numNote)
         if (tag != null && deck == null) dg.add(Lang.t("err_nobattles"))
+        val got = deck
+        if (got != null && tag != looseTag && !noClan && shown == null &&
+            (clans.firstOrNull() ?: "").count { it in 'a'..'z' || it in 'A'..'Z' } >= 4 &&
+            clans.none { TextUtil.clanSim(got.optString("clan"), it) >= TextUtil.threshold(it, 0.5) }) {
+            found = listOf(Choice(got.optString("name"), got.optString("clan"), tag ?: "", 1.0, maybe = true)); deck = null; tag = null
+        }
         var real = found.filter { !it.roster }.sortedByDescending { it.score }.distinctBy { it.tag }
         var roster = found.filter { it.roster }.distinctBy { it.tag }
         // на экране «нет клана»: игроков с кланом убираем (если без клана никого нет, список остаётся как был)
@@ -900,6 +947,9 @@ class ApiClient(private val token: String) {
         }
         real = real.filter { hasBothParts(it.name) }
         roster = roster.filter { hasBothParts(it.name) }
+        // список участников клана: для латинского ника тоже без совсем непохожих
+        if ((nicks.firstOrNull() ?: "").count { it in 'a'..'z' || it in 'A'..'Z' } >= 3)
+            roster = roster.filter { c -> nicks.any { TextUtil.nickSim(c.name, it) >= TextUtil.threshold(it, 0.45) } }
         // совсем непохожие ники в список не попадают (сомнительный, «возможно, он», остаётся и стоит первым)
         val readNicks = nicks + used
         real = real.filter { c -> c.maybe || readNicks.any { TextUtil.nickSim(c.name, it) >= TextUtil.threshold(it, 0.45) } }

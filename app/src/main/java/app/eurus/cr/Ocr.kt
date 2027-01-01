@@ -490,10 +490,11 @@ class Ocr(private val dir: File) {
         // Индийские письмена ML Kit читает как деванагари и часто выдаёт за него мусор, поэтому проход включается и тогда, когда «деванагари» что-то прочитал
         val indicNeeded = extrasOn && (!anyClean || TextUtil.hasDeva(dvT))
         val arHint = tr != null && TextUtil.arabicLetters(tr.first) >= 2
-        val arabicNeeded = extrasOn && (arHint || !anyClean)
+        val weakClan = !nickLine && (pd == null || pd.second < 80)   // клан прочитан неуверенно: возможно, арабский или китайский
+        val arabicNeeded = extrasOn && (arHint || !anyClean || weakClan)
         val koreanNeeded = !retry && (koClean || (!anyClean && !cjkText))
         // Ни один распознаватель ничего не прочитал (короткие ники из каны ML Kit часто пропускает): китайская модель Paddle читает и японский
-        val chineseNeeded = !retry && !anyClean && !cjkText
+        val chineseNeeded = !retry && ((!anyClean && !cjkText) || weakClan)
         class XR(val kind: Int, val text: String, val conf: Int)   // kind: 1 тайский/греческий/тамильский/телугу, 2 арабский, 3 корейский, 4 китайский/японский
         fun job(kind: Int, m: PaddleRec) = java.util.concurrent.Callable<XR?> {
             try { m.read(strip, nickLine)?.let { XR(kind, it.first, it.second) } } catch (_: Throwable) { null }
@@ -507,6 +508,7 @@ class Ocr(private val dir: File) {
         if (arabicNeeded && paddleAr.ready()) jobs.add(job(2, paddleAr))
         if (koreanNeeded && paddleKo.ready()) jobs.add(job(3, paddleKo))
         if (chineseNeeded && paddleZh.ready()) jobs.add(job(4, paddleZh))
+        if (el() > 3_500L) jobs.clear()   // уже долго: ищем с тем, что прочитано
         val tX0 = el()
         val xr: List<XR> = if (jobs.isEmpty()) emptyList()
             else try { extraPool.invokeAll(jobs, 3, TimeUnit.SECONDS).mapNotNull { f -> try { f.get() } catch (_: Throwable) { null } } } catch (_: Throwable) { emptyList() }
