@@ -40,19 +40,8 @@ object Access {
 
     fun latestName(ctx: Context): String = prefs(ctx).getString("latest_name", "") ?: ""
     fun notes(ctx: Context): String = prefs(ctx).getString("notes", "") ?: ""
-    fun updateAvailable(ctx: Context): Boolean = required() && prefs(ctx).getLong("latest", 0L) > versionCode(ctx) && newerName(latestName(ctx), versionName(ctx))
-
-    // Номер сборки в /release мог быть указан неверно: если название версии не новее установленной, баннер не нужен
-    private fun newerName(latest: String, mine: String): Boolean {
-        if (!latest.contains('.')) return true
-        val a = latest.split('.').map { p -> p.filter { it.isDigit() }.toIntOrNull() ?: 0 }
-        val b = mine.split('.').map { p -> p.filter { it.isDigit() }.toIntOrNull() ?: 0 }
-        for (i in 0 until maxOf(a.size, b.size)) {
-            val d = a.getOrElse(i) { 0 } - b.getOrElse(i) { 0 }
-            if (d != 0) return d > 0
-        }
-        return false
-    }
+    fun updateAvailable(ctx: Context): Boolean = required() && prefs(ctx).getLong("latest", 0L) > versionCode(ctx) &&
+        latestName(ctx).trim().removePrefix("v") != versionName(ctx)
     fun updateRequired(ctx: Context): Boolean = required() && prefs(ctx).getLong("min_ver", 0L) > versionCode(ctx)
 
     fun isAllowed(ctx: Context): Boolean = isSubscribed(ctx) && !updateRequired(ctx)

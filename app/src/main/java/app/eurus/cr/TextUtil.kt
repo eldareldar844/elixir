@@ -174,21 +174,6 @@ object TextUtil {
      * Сходство имени игрока из API с прочитанным ником. Эмодзи и значки в начале, в конце или между словами OCR читает как одну-две
      * лишние буквы, поэтому допускаем лишнюю букву с края прочитанного ника (с небольшим штрафом).
      */
-    // Декоративные «шрифты» из букв других алфавитов (ɳ вместо n, ԃ вместо d): на экране они читаются как обычная латиница
-    private val DECO: Map<Char, Char> = listOf(
-        "a" to "ȺⱥĄąɑα", "b" to "ɓβҍ", "c" to "ƈȼςϲ", "d" to "ԃɗɖժđ", "e" to "ҽɛєεɇ", "f" to "ƒʄ", "g" to "ɠǥ",
-        "h" to "ɦħհ", "i" to "ɨιí", "j" to "ʝɉ", "k" to "ƙκ", "l" to "ʅɭŀƖ", "m" to "ɱʍ", "n" to "ɳηղɲռ", "o" to "σօøØ",
-        "p" to "ρƥ", "q" to "զʠ", "r" to "ɾɼɽг", "s" to "ʂѕ", "t" to "ƚʈτ", "u" to "υʊμմ", "v" to "ʋѵν", "w" to "ɯաω",
-        "x" to "χҳ", "y" to "ყʏɣ", "z" to "ȥʐ"
-    ).flatMap { (plain, fancy) -> fancy.map { it to plain[0] } }.toMap()
-
-    private fun deco(name: String): String? {
-        if (name.none { it in DECO }) return null
-        val out = name.map { DECO[it] ?: it }.joinToString("")
-        // настоящие греческие, армянские и прочие ники целиком в латиницу не превращаются: их не трогаем
-        return if (out.all { !it.isLetter() || it.code < 0x250 }) out else null
-    }
-
     fun nickSim(apiName: String, read: String): Double {
         // ник из одних знаков: сравниваем сами знаки, ( и <, ) и > считаем одинаковыми
         if (core(apiName).isEmpty()) {
@@ -197,7 +182,6 @@ object TextUtil {
             if (a.length >= 2 && a == sym(read)) return 1.0
         }
         var best = maxOf(sim(apiName, read), wildSim(apiName, read) - 0.04)
-        if (read.any { it in 'a'..'z' || it in 'A'..'Z' }) deco(apiName)?.let { best = maxOf(best, sim(it, read) - 0.05) }
         val a = cps(core(read))
         if (a.size >= 5) {
             fun sub(from: Int, to: Int): String { val sb = StringBuilder(); for (i in from until to) sb.appendCodePoint(a[i]); return sb.toString() }
@@ -370,7 +354,7 @@ object TextUtil {
         for (c in list) {
             val k = core(c)
             if (k.length < 3) continue
-            if (k.length >= 6 && k.count { it.isLetter() } < 3 && k.count { it.isDigit() } * 100 > k.length * 45 && !c.trim().matches(Regex("\\d+\\s*[xX×]\\s*\\d+"))) continue
+            if (k.length >= 6 && k.count { it.isDigit() } * 100 > k.length * 45 && !c.trim().matches(Regex("\\d+\\s*[xX×]\\s*\\d+"))) continue
             if (!plausible(c)) continue
             if (out.any { sim(it, c) >= 0.96 }) continue   // варианты чтения («German» и «Cerman») оставляем оба: по каждому ищем клан
             out.add(c)

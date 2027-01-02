@@ -78,10 +78,7 @@ function pl(d){
  return out}
 function tmr(s){return s.t?'<div class="tm">'+(s.t.ocr?L.tr+(s.t.ocr/1000).toFixed(1)+L.s+' · ':'')+L.tf+(s.t.find/1000).toFixed(1)+L.s+'</div>':''}
 function dgx(s){return s.diag?'<div class="dg">'+esc(s.diag)+'</div>':''}
-let cur=null;
-function addStats(tag,st){if(cur&&cur.deck&&cur.deck.tag===tag){cur.deck.stats=st;render(cur)}}
 function render(s){
- cur=s.status==='ok'?s:null;
  if(s.status==='hint'){v.innerHTML='<div class="st" style="animation:none">'+esc(s.msg)+(s.retry?'<br><small>'+L.again+'</small>':'')+'</div>'+(s.cf?'<button class="ch" onclick="Android.check()">'+esc(L.cfbtn)+'</button>':'');return}
  if(s.status==='searching'){v.innerHTML='<div class="st">'+L.srch+esc(s.nick)+'…</div>';return}
  if(s.status==='choose'&&s.roster){v.innerHTML='<div class="dg" style="margin:4px 0 0">'+esc(L.rost.replace('%',s.clan||''))+'</div><div class="rg">'+(s.choices||[]).map(c=>'<button class="rc" onclick="Android.pick(\''+esc(c.t)+'\')">'+esc(c.n||'—')+'</button>').join('')+'</div>'+dgx(s)+tmr(s);return}

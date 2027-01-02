@@ -324,7 +324,29 @@ class ApiClient(private val token: String) {
         return null
     }
 
-    private fun lastDeck(tag: String, needStats: Boolean = shownNum != null): JSONObject? {
+    // Кубки, лига Path of Legends (10 = Абсолютный чемпион: тогда показываем медали) и процент побед игрока
+    private fun parseStats(body: String?): JSONObject? {
+        if (body == null) return null
+        val o = JSONObject(body)
+        val pol = o.optJSONObject("currentPathOfLegendSeasonResult")
+        val league = pol?.optInt("leagueNumber", 0) ?: 0
+        val medals = pol?.optInt("trophies", -1) ?: -1
+        // рекорд за все сезоны Path of Legends
+        val best = o.optJSONObject("bestPathOfLegendSeasonResult")
+        val bl = best?.optInt("leagueNumber", 0) ?: 0
+        val bm = best?.optInt("trophies", -1) ?: -1
+        val w = o.optInt("wins", -1); val l = o.optInt("losses", -1)
+        return JSONObject()
+            .put("trophies", o.optInt("trophies", -1))
+            .put("league", league)
+            .put("medals", if (medals > 0) medals else -1)
+            .put("bestLeague", bl)
+            .put("bestMedals", if (bm > 0) bm else -1)
+            .put("wr", if (w >= 0 && l >= 0 && w + l > 0) Math.round(w * 100.0 / (w + l)).toInt() else -1)
+            .put("raw", "cur=" + (pol?.toString() ?: "-") + " best=" + (best?.toString() ?: "-"))
+    }
+
+    private fun lastDeck(tag: String): JSONObject? {
         val pf = orch.submit(Callable<String?> { try { getOrNull("/players/${enc(tag)}") } catch (_: Exception) { null } })
         val log = JSONArray(get("/players/${enc(tag)}/battlelog"))
         var fromProfile = false
@@ -394,7 +416,8 @@ class ApiClient(private val token: String) {
             if (isAq) { if (i > 2) s.kind = KIND_NORMAL; continue }
             when (i) {
                 0 -> if (s.kind == KIND_HERO || aqEvo) s.kind = KIND_NORMAL
-                1 -> if (s.kind == KIND_EVO && !aqEvo) s.kind = KIND_NORMAL   // эво КЛ заняла слот героя: 2-й может быть эво или герой
+                // при эво Королевы лучниц в 3-м слоте во 2-м может стоять и эво
+                1 -> if (s.kind == KIND_EVO && !(slots.getOrNull(2)?.let { it.name == AQ && it.kind == KIND_EVO } ?: false)) s.kind = KIND_NORMAL
                 2 -> {}
                 else -> s.kind = KIND_NORMAL
             }
@@ -423,11 +446,9 @@ class ApiClient(private val token: String) {
         }
         val towers = JSONArray()
         me.optJSONArray("supportCards")?.let { for (i in 0 until it.length()) towers.put(it.getJSONObject(i).getString("name")) }
-        // Профиль ждём, только если по нему проверяется число под кланом; иначе колода показывается сразу
-        val stats = if (needStats || pf.isDone) try { parseStats(pf.get(2, TimeUnit.SECONDS)) } catch (_: Exception) { null } else null
-        if (stats == null && !pf.isDone) { if (pending.size > 50) pending.clear(); pending[tag] = pf }
+        val stats = try { parseStats(pf.get(2, TimeUnit.SECONDS)) } catch (_: Exception) { null }
         return JSONObject().put("player", me.optString("name")).put("clan", me.optJSONObject("clan")?.optString("name") ?: "")
-            .put("stats", stats ?: JSONObject.NULL).put("tag", tag)
+            .put("stats", stats ?: JSONObject.NULL)
             .put("mode", b.optJSONObject("gameMode")?.optString("name") ?: "")
             .put("avg", if (n > 0) Math.round(sum * 10.0 / n) / 10.0 else JSONObject.NULL)
             .put("cards", cards).put("towers", towers).put("fromProfile", fromProfile).put("modeMiss", modeMiss).put("form", recentForm(log))
@@ -470,34 +491,6 @@ class ApiClient(private val token: String) {
     }
 
     companion object {
-        private val pending = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.Future<String?>>()
-        fun lateStats(tag: String): JSONObject? {
-            val f = pending.remove(tag) ?: return null
-            return try { parseStats(f.get(5, TimeUnit.SECONDS)) } catch (_: Exception) { null }
-        }
-
-        // Кубки, лига Path of Legends (10 = Абсолютный чемпион: тогда показываем медали) и процент побед игрока
-        internal fun parseStats(body: String?): JSONObject? {
-            if (body == null) return null
-            val o = JSONObject(body)
-            val pol = o.optJSONObject("currentPathOfLegendSeasonResult")
-            val league = pol?.optInt("leagueNumber", 0) ?: 0
-            val medals = pol?.optInt("trophies", -1) ?: -1
-            // рекорд за все сезоны Path of Legends
-            val best = o.optJSONObject("bestPathOfLegendSeasonResult")
-            val bl = best?.optInt("leagueNumber", 0) ?: 0
-            val bm = best?.optInt("trophies", -1) ?: -1
-            val w = o.optInt("wins", -1); val l = o.optInt("losses", -1)
-            return JSONObject()
-                .put("trophies", o.optInt("trophies", -1))
-                .put("league", league)
-                .put("medals", if (medals > 0) medals else -1)
-                .put("bestLeague", bl)
-                .put("bestMedals", if (bm > 0) bm else -1)
-                .put("wr", if (w >= 0 && l >= 0 && w + l > 0) Math.round(w * 100.0 / (w + l)).toInt() else -1)
-                .put("raw", "cur=" + (pol?.toString() ?: "-") + " best=" + (best?.toString() ?: "-"))
-        }
-
         // Общее для всех поисков: клиент, потоки и кэши. Сам ApiClient создаётся заново на каждый поиск (см. freshApi в CaptureService),
         // поэтому режим, число под кланом, срок и флаг отмены у каждого поиска свои и не путаются при повторе и новом поиске.
         private val http = OkHttpClient.Builder().connectTimeout(3, TimeUnit.SECONDS).callTimeout(3, TimeUnit.SECONDS)
@@ -613,6 +606,13 @@ class ApiClient(private val token: String) {
         return false
     }
 
+    // Кубки и лига: игрок показывается, только если число в профиле подходит. «Лига N» сравнивается по номеру лиги
+    private fun strictFits(n: Int, stats: JSONObject?): Boolean = when {
+        mode != "trophies" && mode != "league" -> true
+        mode == "league" && n in 1..7 -> stats?.optInt("league", 0) == n
+        else -> numberFits(n, stats) == true
+    }
+
     private class Round(val tag: String?, val choices: List<Choice>, val diag: List<String>, val cf: Boolean, val alts: List<String> = emptyList(), val incomplete: Boolean = false)
 
     /**
@@ -640,7 +640,7 @@ class ApiClient(private val token: String) {
         val top = cands.sortedByDescending { it.score }.distinctBy { it.tag }.take(8)
         if (top.isEmpty()) return null
         val futs = top.map { c -> orch.submit(Callable<Pair<String, Boolean?>> {
-            val d = try { lastDeck(c.tag, true) } catch (_: Exception) { null }
+            val d = try { lastDeck(c.tag) } catch (_: Exception) { null }
             c.tag to (d?.let { numberFits(shown, it.optJSONObject("stats")) })
         }) }
         val ok = ArrayList<String>()
@@ -941,16 +941,22 @@ class ApiClient(private val token: String) {
         if (numNote != null) dg.add(numNote)
         if (tag != null && deck == null) dg.add(Lang.t("err_nobattles"))
         val got = deck
-        if (got != null && tag != looseTag && !noClan && shown == null &&
+        if (got != null && tag != looseTag && !noClan &&
             (clans.firstOrNull() ?: "").count { it in 'a'..'z' || it in 'A'..'Z' } >= 4 &&
             clans.none { TextUtil.clanSim(got.optString("clan"), it) >= TextUtil.threshold(it, 0.5) }) {
             found = listOf(Choice(got.optString("name"), got.optString("clan"), tag ?: "", 1.0, maybe = true)); deck = null; tag = null
+        }
+        // найденная колода: число на экране обязано подходить, а при «нет клана» игрок не должен быть в клане
+        deck?.let { dk ->
+            val wrongNum = shown != null && !strictFits(shown, parseStats(getOrNull("/players/${enc(tag ?: "")}")))
+            val hasClan = dk.optString("clan").let { it.isNotBlank() && it != "—" && !TextUtil.isNoClan(listOf(it)) }
+            if (wrongNum || (noClan && hasClan)) { found = emptyList(); deck = null; tag = null }
         }
         var real = found.filter { !it.roster }.sortedByDescending { it.score }.distinctBy { it.tag }
         var roster = found.filter { it.roster }.distinctBy { it.tag }
         // на экране «нет клана»: игроков с кланом убираем (если без клана никого нет, список остаётся как был)
         if (noClan) {
-            fun free(l: List<Choice>) = l.filter { it.clan.isBlank() || it.clan == "—" || TextUtil.isNoClan(listOf(it.clan)) }.ifEmpty { l }
+            fun free(l: List<Choice>) = l.filter { it.clan.isBlank() || it.clan == "—" || TextUtil.isNoClan(listOf(it.clan)) }
             real = free(real); roster = free(roster)
         }
         real = real.filter { hasBothParts(it.name) }
@@ -977,22 +983,21 @@ class ApiClient(private val token: String) {
                 for (part in l.take(40).chunked(10)) {
                     if (cancelled || System.currentTimeMillis() >= end) break
                     val futs = part.map { c -> orch.submit(Callable<Boolean?> {
-                        try { numberFits(shown, parseStats(getOrNull("/players/${enc(c.tag)}"))) } catch (_: Exception) { null }
+                        try { strictFits(shown, parseStats(getOrNull("/players/${enc(c.tag)}"))) } catch (_: Exception) { null }
                     }) }
                     part.forEachIndexed { i, c ->
                         val fit = try { futs[i].get(maxOf(1L, end - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (_: Exception) { null }
-                        if (fit != false) kept.add(c)
+                        if (fit == true) kept.add(c)
                     }
                     for (f in futs) f.cancel(true)
                     checked += part.size
                 }
-                kept.addAll(l.drop(checked))   // непроверенные остаются в конце
-                return kept.ifEmpty { l }   // не подошёл никто: возможно, число прочитано неверно
+                return kept   // непроверенные и неподходящие не показываются
             }
             if (real.isNotEmpty()) real = byNumber(real) else roster = byNumber(roster)
         }
         val (mine, rest) = real.partition { inClan(it) }
-        val uniq = if (real.isNotEmpty()) mine.take(4) + rest.take(8).map { Choice(it.name, it.clan, it.tag, it.score, it.roster, it.maybe, other = true) }
+        val uniq = if (real.isNotEmpty()) mine.take(4)
             else roster.take(12)
         return Outcome(deck, if (deck != null) emptyList() else uniq, dg.joinToString(" · "), cf, used, tag != null && deck == null, incomplete)
     }
