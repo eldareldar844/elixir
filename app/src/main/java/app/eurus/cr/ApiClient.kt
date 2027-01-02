@@ -324,29 +324,7 @@ class ApiClient(private val token: String) {
         return null
     }
 
-    // Кубки, лига Path of Legends (10 = Абсолютный чемпион: тогда показываем медали) и процент побед игрока
-    private fun parseStats(body: String?): JSONObject? {
-        if (body == null) return null
-        val o = JSONObject(body)
-        val pol = o.optJSONObject("currentPathOfLegendSeasonResult")
-        val league = pol?.optInt("leagueNumber", 0) ?: 0
-        val medals = pol?.optInt("trophies", -1) ?: -1
-        // рекорд за все сезоны Path of Legends
-        val best = o.optJSONObject("bestPathOfLegendSeasonResult")
-        val bl = best?.optInt("leagueNumber", 0) ?: 0
-        val bm = best?.optInt("trophies", -1) ?: -1
-        val w = o.optInt("wins", -1); val l = o.optInt("losses", -1)
-        return JSONObject()
-            .put("trophies", o.optInt("trophies", -1))
-            .put("league", league)
-            .put("medals", if (medals > 0) medals else -1)
-            .put("bestLeague", bl)
-            .put("bestMedals", if (bm > 0) bm else -1)
-            .put("wr", if (w >= 0 && l >= 0 && w + l > 0) Math.round(w * 100.0 / (w + l)).toInt() else -1)
-            .put("raw", "cur=" + (pol?.toString() ?: "-") + " best=" + (best?.toString() ?: "-"))
-    }
-
-    private fun lastDeck(tag: String): JSONObject? {
+    private fun lastDeck(tag: String, needStats: Boolean = shownNum != null): JSONObject? {
         val pf = orch.submit(Callable<String?> { try { getOrNull("/players/${enc(tag)}") } catch (_: Exception) { null } })
         val log = JSONArray(get("/players/${enc(tag)}/battlelog"))
         var fromProfile = false
@@ -416,7 +394,7 @@ class ApiClient(private val token: String) {
             if (isAq) { if (i > 2) s.kind = KIND_NORMAL; continue }
             when (i) {
                 0 -> if (s.kind == KIND_HERO || aqEvo) s.kind = KIND_NORMAL
-                1 -> if (s.kind == KIND_EVO) s.kind = KIND_NORMAL
+                1 -> if (s.kind == KIND_EVO && !aqEvo) s.kind = KIND_NORMAL   // эво КЛ заняла слот героя: 2-й может быть эво или герой
                 2 -> {}
                 else -> s.kind = KIND_NORMAL
             }
@@ -445,9 +423,11 @@ class ApiClient(private val token: String) {
         }
         val towers = JSONArray()
         me.optJSONArray("supportCards")?.let { for (i in 0 until it.length()) towers.put(it.getJSONObject(i).getString("name")) }
-        val stats = try { parseStats(pf.get(2, TimeUnit.SECONDS)) } catch (_: Exception) { null }
+        // Профиль ждём, только если по нему проверяется число под кланом; иначе колода показывается сразу
+        val stats = if (needStats || pf.isDone) try { parseStats(pf.get(2, TimeUnit.SECONDS)) } catch (_: Exception) { null } else null
+        if (stats == null && !pf.isDone) { if (pending.size > 50) pending.clear(); pending[tag] = pf }
         return JSONObject().put("player", me.optString("name")).put("clan", me.optJSONObject("clan")?.optString("name") ?: "")
-            .put("stats", stats ?: JSONObject.NULL)
+            .put("stats", stats ?: JSONObject.NULL).put("tag", tag)
             .put("mode", b.optJSONObject("gameMode")?.optString("name") ?: "")
             .put("avg", if (n > 0) Math.round(sum * 10.0 / n) / 10.0 else JSONObject.NULL)
             .put("cards", cards).put("towers", towers).put("fromProfile", fromProfile).put("modeMiss", modeMiss).put("form", recentForm(log))
@@ -490,6 +470,34 @@ class ApiClient(private val token: String) {
     }
 
     companion object {
+        private val pending = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.Future<String?>>()
+        fun lateStats(tag: String): JSONObject? {
+            val f = pending.remove(tag) ?: return null
+            return try { parseStats(f.get(5, TimeUnit.SECONDS)) } catch (_: Exception) { null }
+        }
+
+        // Кубки, лига Path of Legends (10 = Абсолютный чемпион: тогда показываем медали) и процент побед игрока
+        internal fun parseStats(body: String?): JSONObject? {
+            if (body == null) return null
+            val o = JSONObject(body)
+            val pol = o.optJSONObject("currentPathOfLegendSeasonResult")
+            val league = pol?.optInt("leagueNumber", 0) ?: 0
+            val medals = pol?.optInt("trophies", -1) ?: -1
+            // рекорд за все сезоны Path of Legends
+            val best = o.optJSONObject("bestPathOfLegendSeasonResult")
+            val bl = best?.optInt("leagueNumber", 0) ?: 0
+            val bm = best?.optInt("trophies", -1) ?: -1
+            val w = o.optInt("wins", -1); val l = o.optInt("losses", -1)
+            return JSONObject()
+                .put("trophies", o.optInt("trophies", -1))
+                .put("league", league)
+                .put("medals", if (medals > 0) medals else -1)
+                .put("bestLeague", bl)
+                .put("bestMedals", if (bm > 0) bm else -1)
+                .put("wr", if (w >= 0 && l >= 0 && w + l > 0) Math.round(w * 100.0 / (w + l)).toInt() else -1)
+                .put("raw", "cur=" + (pol?.toString() ?: "-") + " best=" + (best?.toString() ?: "-"))
+        }
+
         // Общее для всех поисков: клиент, потоки и кэши. Сам ApiClient создаётся заново на каждый поиск (см. freshApi в CaptureService),
         // поэтому режим, число под кланом, срок и флаг отмены у каждого поиска свои и не путаются при повторе и новом поиске.
         private val http = OkHttpClient.Builder().connectTimeout(3, TimeUnit.SECONDS).callTimeout(3, TimeUnit.SECONDS)
@@ -632,7 +640,7 @@ class ApiClient(private val token: String) {
         val top = cands.sortedByDescending { it.score }.distinctBy { it.tag }.take(8)
         if (top.isEmpty()) return null
         val futs = top.map { c -> orch.submit(Callable<Pair<String, Boolean?>> {
-            val d = try { lastDeck(c.tag) } catch (_: Exception) { null }
+            val d = try { lastDeck(c.tag, true) } catch (_: Exception) { null }
             c.tag to (d?.let { numberFits(shown, it.optJSONObject("stats")) })
         }) }
         val ok = ArrayList<String>()

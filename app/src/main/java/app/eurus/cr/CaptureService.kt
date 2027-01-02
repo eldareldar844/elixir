@@ -73,6 +73,7 @@ class CaptureService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadScheduledExecutor()
     private val ioPool = Executors.newFixedThreadPool(2)
+    private val cloudPool = Executors.newCachedThreadPool()
     private val ocr by lazy { Ocr(java.io.File(filesDir, "tess")) }
     private var root: View? = null
     private var web: WebView? = null
@@ -821,6 +822,12 @@ class CaptureService : Service() {
     private fun push(o: JSONObject) {
         val js = o.toString().replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
         main.post { web?.evaluateJavascript("render($js)", null) }
+        // колода уже на экране, профиль (кубки, лига, винрейт) дописываем, когда придёт
+        val tag = o.optJSONObject("deck")?.optString("tag").orEmpty()
+        if (tag.isNotEmpty() && o.optJSONObject("deck")?.optJSONObject("stats") == null) cloudPool.execute {
+            val s = ApiClient.lateStats(tag) ?: return@execute
+            main.post { web?.evaluateJavascript("addStats(${JSONObject.quote(tag)},$s)", null) }
+        }
     }
 
     // Пустой серый значок клана (у игрока без клана) vs цветной значок. Не зависит от языка игры.
@@ -974,11 +981,19 @@ class CaptureService : Service() {
     }
 
     // Трудный ник читает Gemini через наш Worker: уходит только полоска с ником и кланом. Лимит на телефон считает сервер
-    private fun cloudRead(): Pair<String, String>? {
+    // Картинка сжимается сразу (пока кадр не сменился), сеть идёт в отдельном потоке
+    private fun cloudStart(): java.util.concurrent.Future<Pair<String, String>?>? {
         val img = lastCrop ?: return null
         if (!Access.required()) return null
+        val bytes = java.io.ByteArrayOutputStream().also { img.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+        return cloudPool.submit(java.util.concurrent.Callable<Pair<String, String>?> { cloudSend(bytes) })
+    }
+
+    private fun cloudWait(f: java.util.concurrent.Future<Pair<String, String>?>?): Pair<String, String>? =
+        try { f?.get(9, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) { null }
+
+    private fun cloudSend(bytes: ByteArray): Pair<String, String>? {
         return try {
-            val bytes = java.io.ByteArrayOutputStream().also { img.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
             val url = Config.SUB_API.trimEnd('/') + "/ocr?d=" + Access.deviceId(this)
             val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
             c.connectTimeout = 3000; c.readTimeout = 6000
@@ -1235,8 +1250,10 @@ class CaptureService : Service() {
             val dbg = StringBuilder()
         // Сначала быстрая латиница. Если она не уверена, сразу Gemini; долгие модели остаются запасными (Gemini не ответил)
         var cloudDone = false
+        var cloudF: java.util.concurrent.Future<Pair<String, String>?>? = null   // один запрос на бой, ответ пригодится и позже
         grabStrips(needNum)?.let { fr ->
-            if (!quickLatin(fr.nick)) cloudRead()?.let { (gNick, gClan) ->
+            cloudF = cloudStart()   // Gemini стартует одновременно с быстрой латиницей
+            if (!quickLatin(fr.nick)) cloudWait(cloudF)?.let { (gNick, gClan) ->
                 cloudDone = true; gotFrame = true; noBadge = fr.noBadge
                 nickLists.add(listOf(gNick))
                 if (gClan.isNotEmpty()) { clanLists.add(listOf(gClan)); clanRaw.add(gClan) }
@@ -1344,7 +1361,7 @@ class CaptureService : Service() {
             val clans = if (noClan || clanTag != null) emptyList() else clanTexts
             val tOcr = System.currentTimeMillis() - t0
             val hint = if (ocr.tessReady()) "" else Lang.t("hint_tess")
-            if (nicks.isEmpty() && !cloudDone) cloudRead()?.let { nicks = listOf(it.first) }
+            if (nicks.isEmpty() && !cloudDone) cloudWait(cloudF)?.let { nicks = listOf(it.first) }
             if (nicks.isEmpty()) {
                 Stats.report(this, 0, 0, Stats.R_NN, mode = curMode())
                 if (dbgOn) DebugLog.append(this, "${dbg}ник не прочитан\n\n")
@@ -1380,7 +1397,7 @@ class CaptureService : Service() {
             }
             // колоды нет и это не просто тёзки с точно таким ником: перечитываем ник через Gemini и ищем ещё раз
         val exact = out.choices.any { !it.maybe && TextUtil.core(it.name).isNotEmpty() && TextUtil.core(it.name) == TextUtil.core(nicks[0]) }
-        if (out.deck == null && !exact && !cloudDone) cloudRead()?.let { (gNick, gClan) ->
+        if (out.deck == null && !exact && !cloudDone) cloudWait(cloudF)?.let { (gNick, gClan) ->
             val free = noClan || (gClan.isNotEmpty() && TextUtil.isNoClan(listOf(gClan)))
             val gClans = if (free) emptyList<String>() else (listOf(gClan).filter { it.isNotEmpty() } + clans).distinct()
             if (gNick != nicks[0] || gClans.firstOrNull() != clans.firstOrNull()) {
