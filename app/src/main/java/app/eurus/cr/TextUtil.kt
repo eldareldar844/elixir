@@ -30,7 +30,8 @@ object TextUtil {
     // Латинские буквы с диакритикой для сравнения сводятся к обычным (ü -> u, ş -> s, ñ -> n, ă -> a, ệ -> e): OCR часто теряет значок
     // или добавляет лишний, а в нике игрока он есть. Другие письменности не трогаем: у них знаки меняют смысл.
     private val LAT_EXTRA = mapOf('đ'.code to "d", 'ð'.code to "d", 'ł'.code to "l", 'ø'.code to "o", 'ß'.code to "ss", 'æ'.code to "ae",
-        'œ'.code to "oe", 'ħ'.code to "h", 'þ'.code to "th", 'ŧ'.code to "t", 'ı'.code to "i")
+        'œ'.code to "oe", 'ħ'.code to "h", 'þ'.code to "th", 'ŧ'.code to "t", 'ı'.code to "i",
+        'ƀ'.code to "b")
     private fun appendFolded(sb: StringBuilder, cp: Int) {
         if (cp < 0x80 || Character.UnicodeScript.of(cp) != Character.UnicodeScript.LATIN) { sb.appendCodePoint(cp); return }
         val low = Character.toLowerCase(cp)

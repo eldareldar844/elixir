@@ -131,6 +131,9 @@ class CaptureService : Service() {
     @Volatile private var noClanSearch = false // у игрока нет клана: сайт единственный путь, ждём его до конца потолка
     @Volatile private var warmTs = 0L          // когда пропуск Cloudflare в последний раз подтверждён
     @Volatile private var cfWait = false       // в текущем поиске проверка не прошла за CF_WAIT_MS
+    @Volatile private var searched = false     // уже был поиск: стартовые подсказки не затирают его результат
+    @Volatile private var siteChecked = false  // доступ к сайту при запуске уже проверялся
+    @Volatile private var cover: String? = null // чем закрыт ник на последнем кадре (ключ сообщения)
     @Volatile private var warming = false      // идёт прогрев: проверка Cloudflare в фоне
     @Volatile private var loadGen = 0          // счётчик загрузок страницы поиска (чтобы не усыпить окно, пока оно нужно)
     @Volatile private var cfHit = false        // в текущем поиске сайт просил проверку (или мы его пропустили из-за неё)
@@ -174,6 +177,7 @@ class CaptureService : Service() {
         val prefs = getSharedPreferences("eurus", MODE_PRIVATE)
         prefs.edit().putBoolean("cf_open", false).apply()   // если окно проверки закрылось аварийно, оверлей не должен остаться скрытым
         prefs.registerOnSharedPreferenceChangeListener(langListener)
+        ApiClient.picks = getSharedPreferences("picks", MODE_PRIVATE)
         api = ApiClient(prefs.getString("token", "") ?: "")
         warmTs = prefs.getLong("warm_ts", 0L)
         prefs.getString("region", null)?.split(",")?.mapNotNull { it.trim().toFloatOrNull() }
@@ -188,6 +192,11 @@ class CaptureService : Service() {
             main.postDelayed({ push(JSONObject().put("status", "hint")
                 .put("msg", Lang.t("hint_first"))) }, 1500)
         }
+        // доступ к RoyaleAPI: токен проверяем сразу, сайт при первом прогреве
+        Thread {
+            val bad = api?.checkAccess() ?: return@Thread
+            main.postDelayed({ if (!destroyed && !busy.get() && !searched) push(JSONObject().put("status", "hint").put("msg", Lang.t(bad))) }, 2_000)
+        }.apply { isDaemon = true }.start()
         // модели скачиваются кнопкой в главном меню (Models.kt); здесь только загружаем их заранее, чтобы первый поиск не ждал запуска
         Thread { try { ocr.warm() } catch (_: Throwable) {}; try { ocr.warmMore() } catch (_: Throwable) {} }.start()
         Thread { try { IconCache.prefetchIfDue(this, { api?.cardIconUrls() ?: emptyList() }, { destroyed }) } catch (_: Throwable) {} }
@@ -520,7 +529,10 @@ class CaptureService : Service() {
     private fun warmUp() {
         if (destroyed || warming || busy.get() || System.currentTimeMillis() < rlUntil) return
         warming = true
+        val first = !siteChecked
+        siteChecked = true
         Thread {
+            var passed = false
             try {
                 loadGen++
                 searchLoaded = null
@@ -539,12 +551,17 @@ class CaptureService : Service() {
                         cfSkipUntil = 0L
                         try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
                         markWarm()
+                        passed = true
                         break
                     }
                 }
             } catch (_: Throwable) {
             } finally {
                 warming = false
+                if (first && !passed && !destroyed && !busy.get() && !searched) {
+                    val limited = System.currentTimeMillis() < rlUntil
+                    push(JSONObject().put("status", "hint").put("msg", if (limited) Lang.t("rl_msg", rlMinutes()) else Lang.t("cf_need", "")))
+                }
                 if (!busy.get() && !destroyed) sleepSearch()
             }
         }.start()
@@ -561,7 +578,8 @@ class CaptureService : Service() {
         override fun run() {
             if (destroyed) return
             Thread { try { api?.warm() } catch (_: Throwable) {} }.apply { isDaemon = true }.start()
-            if (!busy.get() && !warming && System.currentTimeMillis() >= rlUntil && (!hasClearance() || System.currentTimeMillis() - warmTs > WARM_REFRESH_MS)) warmUp()
+            if (!busy.get() && !warming && System.currentTimeMillis() >= rlUntil && (!hasClearance() || System.currentTimeMillis() - warmTs > WARM_REFRESH_MS ||
+                    (!siteChecked && System.currentTimeMillis() - warmTs > 5 * 60_000L))) warmUp()
             main.postDelayed(this, 4 * 60_000L)
         }
     }
@@ -939,15 +957,40 @@ class CaptureService : Service() {
             val nh = (ch * 0.62f).toInt().coerceAtLeast(10)
             if (x + nw <= sw && ny + nh <= sh) Bitmap.createBitmap(bmp, x, ny, nw, nh) else null
         } catch (_: Throwable) { null } else null
+        val own = ownWindowCovers(sw, sh)
         bmp.recycle()
         // Верхняя половина области = ник, нижняя = клан («Не в клане» у игрока без клана)
         val half = splitRow(crop).coerceIn(1, maxOf(1, crop.height - 1))
         lastCrop = crop.copy(Bitmap.Config.ARGB_8888, false)   // для запасного чтения через сервер
         val nickStrip = Bitmap.createBitmap(crop, 0, 0, crop.width, half)
         var clanStrip = Bitmap.createBitmap(crop, 0, half, crop.width, (crop.height - half).coerceAtLeast(1))
+        cover = if (own) "cover_own" else if (!hasLetters(nickStrip) || lightPanel(nickStrip)) "cover_other" else null
         if (!hasLetters(clanStrip)) clanStrip = Bitmap.createBitmap(clanStrip.width, clanStrip.height, Bitmap.Config.ARGB_8888)
         crop.recycle()
         return Frame(nickStrip, clanStrip, noBadge, num)
+    }
+
+    // Наше окно (или свёрнутая полоска) лежит на строке ника
+    private fun ownWindowCovers(sw: Int, sh: Int): Boolean {
+        val v = ovRoot ?: return false
+        if (v.visibility != View.VISIBLE || v.width == 0) return false
+        val p = IntArray(2); v.getLocationOnScreen(p)
+        val nick = android.graphics.Rect((region[0] * sw).toInt(), (region[1] * sh).toInt(),
+            (region[2] * sw).toInt(), ((region[1] + region[3]) / 2 * sh).toInt())
+        val x = android.graphics.Rect(p[0], p[1], p[0] + v.width, p[1] + v.height)
+        if (!x.intersect(nick)) return false
+        return x.width() * x.height() * 10 >= nick.width() * nick.height()
+    }
+
+    // Сплошная светлая плашка (уведомление, всплывающее окно): в обычной строке ника белого заметно меньше
+    private fun lightPanel(b: Bitmap): Boolean {
+        var n = 0; var light = 0
+        for (y in 0 until b.height step 2) for (x in 0 until b.width step 2) {
+            val c = b.getPixel(x, y)
+            n++
+            if (minOf(c shr 16 and 255, c shr 8 and 255, c and 255) > 225) light++
+        }
+        return n > 0 && light * 100 > 55 * n
     }
 
     // Строка, по которой область делится на ник (сверху) и клан (снизу): середина самой широкой «пустой» полосы между двумя строками текста.
@@ -994,12 +1037,12 @@ class CaptureService : Service() {
         val img = lastCrop ?: return null
         if (!Access.required()) return null
         return try {
-            val bytes = java.io.ByteArrayOutputStream().also { img.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+            val bytes = java.io.ByteArrayOutputStream().also { img.compress(Bitmap.CompressFormat.JPEG, 92, it) }.toByteArray()
             val url = Config.SUB_API.trimEnd('/') + "/ocr?d=" + Access.deviceId(this)
             val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-            c.connectTimeout = 3000; c.readTimeout = 5000
+            c.connectTimeout = 3000; c.readTimeout = 7000
             c.requestMethod = "POST"; c.doOutput = true
-            c.setRequestProperty("Content-Type", "image/png")
+            c.setRequestProperty("Content-Type", "image/jpeg")
             c.outputStream.use { it.write(bytes) }
             val o = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
             c.disconnect()
@@ -1243,6 +1286,7 @@ class CaptureService : Service() {
             var fastNick = false
             var prevRaw: Set<String>? = null
             var fastClan = false
+            searched = true
             var clanBlank = false   // полоска клана пустая: клана нет или он не на кадре
             var shownNum: Int? = null   // число под кланом (кубки или медали)
             val needNum = curMode() !in setOf("tournament", "challenge")   // в Турнире и Испытании число не проверяется, читать его незачем
@@ -1262,7 +1306,7 @@ class CaptureService : Service() {
                     DebugLog.saveImage(this, fr.nick, "${at}_nick.png"); DebugLog.saveImage(this, fr.clan, "${at}_clan.png")
                     dbg.append("фото: ${at}_nick.png, ${at}_clan.png\n")
                 }
-                val g = try { cloudF.get(5_500L, TimeUnit.MILLISECONDS) } catch (_: Exception) { null }
+                val g = try { cloudF.get(7_500L, TimeUnit.MILLISECONDS) } catch (_: Exception) { null }
                 if (g != null) {
                     cloudDone = true
                     nickF.cancel(true); clanF.cancel(true)
@@ -1386,7 +1430,7 @@ class CaptureService : Service() {
                 Stats.report(this, 0, 0, Stats.R_NN, mode = curMode())
                 if (dbgOn) DebugLog.append(this, "${dbg}ник не прочитан\n\n")
                 push(JSONObject().put("status", "error").put("hint", hint)
-                    .put("msg", Lang.t("err_nonick")))
+                    .put("msg", Lang.t(cover ?: "err_nonick")))
                 return
             }
             push(JSONObject().put("status", "searching").put("nick", nicks[0]))
@@ -1462,7 +1506,7 @@ class CaptureService : Service() {
                 else -> {
                     val again = (out.incomplete || out.cf) && !out.noBattles   // повтор имеет смысл, только если поиск не был завершён
                     push(JSONObject().put("status", "notfound").put("nick", nicks[0])
-                        .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", hint)
+                        .put("clan", clans.firstOrNull() ?: "").put("noClan", noClan).put("hint", cover?.let { Lang.t(it) } ?: hint)
                         .put("retry", again).put("diag", out.diag).put("t", times))
                     if (again) lastCtx?.let { startRetry(it) }
                 }

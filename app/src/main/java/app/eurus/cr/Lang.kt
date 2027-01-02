@@ -190,6 +190,10 @@ object Lang {
         "calib_cancel" to ("ОТМЕНА" to "CANCEL"),
         "calib_save" to ("СОХРАНИТЬ" to "SAVE"),
         "hint_saved" to ("Область сохранена. Когда виден ник соперника, нажми ПОИСК" to "Area saved. When the opponent's nick is visible, tap SEARCH"),
+        "cover_own" to ("окно eurus deck закрывает ник: передвинь его и нажми ПОИСК" to "the eurus deck window covers the nick: move it and tap SEARCH"),
+        "cover_other" to ("похоже, ник закрыт баннером или окном: закрой его и нажми ПОИСК" to "the nick seems to be covered by a banner or popup: close it and tap SEARCH"),
+        "start_token" to ("RoyaleAPI не принял токен: проверь токен и IP в приложении" to "RoyaleAPI rejected the token: check the token and IP in the app"),
+        "start_api" to ("нет доступа к RoyaleAPI: проверь интернет или VPN" to "cannot reach RoyaleAPI: check your internet or VPN"),
         "err_nonick" to ("ник не распознан (возможно, только эмодзи/символы). Нажми ПОИСК ещё раз" to
             "nick not recognized (maybe only emoji/symbols). Tap SEARCH again"),
         "hint_tess" to ("кириллица/арабский: модели не скачаны (главное меню → Модели распознавания)" to "Cyrillic/Arabic: models not downloaded (main menu → Text recognition models)"),

@@ -104,6 +104,20 @@ class ApiClient(private val token: String) {
         } catch (_: Exception) {}
     }
 
+    /** Проверка доступа при запуске. null: всё в порядке, иначе ключ сообщения. */
+    fun checkAccess(): String? = try {
+        val req = Request.Builder().url(base + "/clans?name=eurus&limit=1")
+            .header("Authorization", "Bearer ${token.filter { !it.isWhitespace() }}")
+            .header("User-Agent", "eurus-cr/0.1").header("Accept", "application/json").build()
+        http.newBuilder().callTimeout(8, TimeUnit.SECONDS).build().newCall(req).execute().use { r ->
+            when {
+                r.isSuccessful -> null
+                r.code == 401 || r.code == 403 -> "start_token"
+                else -> "start_api"
+            }
+        }
+    } catch (_: Exception) { "start_api" }
+
     // 404 и 400 не считаем фатальной ошибкой: просто «ничего не найдено»
     private fun getOrNull(path: String): String? =
         try { get(path) } catch (e: RuntimeException) {
@@ -501,6 +515,8 @@ class ApiClient(private val token: String) {
         private val orch = Executors.newCachedThreadPool()
         private val cache = ConcurrentHashMap<String, Pair<Long, String>>()
         private val tagCache = ConcurrentHashMap<String, String>()
+        /** Выбранные вручную игроки: сохраняются и после перезапуска. */
+        @Volatile var picks: android.content.SharedPreferences? = null
         @Volatile private var lastKey = ""   // ник+клан последнего поиска
         private val dbgNotes = java.util.Collections.synchronizedList(ArrayList<String>())
         /** Максимальный уровень карты в игре (с ноября 2025 это 16). */
@@ -605,6 +621,15 @@ class ApiClient(private val token: String) {
         }
         return false
     }
+
+    // Лига, число это медали, а в профиле их нет (или профиль не загрузился): сверить нечем
+    private fun noMedals(n: Int, stats: JSONObject?): Boolean =
+        mode == "league" && n in 8..4000 && (stats == null || stats.optInt("medals", -1) < 0)
+
+    // Ник почти точно и клан совпали с прочитанными на экране
+    private fun sameNickClan(name: String, clan: String, nicks: List<String>, clans: List<String>): Boolean =
+        clan.isNotBlank() && clan != "—" && nicks.any { TextUtil.nickSim(name, it) >= 0.9 } &&
+            clans.any { TextUtil.clanSim(clan, it) >= TextUtil.threshold(it, 0.6) }
 
     // Кубки и лига: игрок показывается, только если число в профиле подходит. «Лига N» сравнивается по номеру лиги
     private fun strictFits(n: Int, stats: JSONObject?): Boolean = when {
@@ -780,7 +805,15 @@ class ApiClient(private val token: String) {
      * more: перечитанные другими распознавателями варианты ника (готовятся параллельно поиску). Если по основным вариантам
      * игрок не найден и время осталось, поиск повторяется с ними в том же вызове.
      */
-    fun remember(tag: String) { if (lastKey.isNotEmpty() && tag.isNotEmpty()) tagCache[lastKey] = tag }
+    fun remember(tag: String) {
+        if (lastKey.isEmpty() || tag.isEmpty()) return
+        tagCache[lastKey] = tag
+        picks?.let { p ->
+            val e = p.edit()
+            if (p.all.size >= 500) e.clear()
+            e.putString(lastKey, tag).apply()
+        }
+    }
 
     fun lookup(nicksRead: List<String>, clansRead: List<String>, noClan: Boolean, clanTag: String?,
                searchDeadline: Long, finalDeadline: Long, more: Future<Extra>?, shown: Int?,
@@ -807,9 +840,10 @@ class ApiClient(private val token: String) {
         shownNum = shown
         val ckey = cacheKey(nicks, clans)
         lastKey = ckey
-        if (ckey.isNotEmpty()) tagCache[ckey]?.let { t ->
+        if (ckey.isNotEmpty()) (tagCache[ckey] ?: picks?.getString(ckey, null))?.let { t ->
             val d = try { lastDeck(t) } catch (_: Exception) { null }
-            if (d != null && (shown == null || numberFits(shown, d.optJSONObject("stats")) != false)) return Outcome(d, emptyList(), Lang.t("d_mem"))
+            if (d != null && (shown == null || numberFits(shown, d.optJSONObject("stats")) != false ||
+                    noMedals(shown, d.optJSONObject("stats")))) return Outcome(d, emptyList(), Lang.t("d_mem"))
             if (d != null) tagCache.remove(ckey)   // число на экране не совпало: запомненный игрок не тот
         }
         val r1 = round(nicks, clans, noClan, clanTag, searchDeadline, site)
@@ -948,7 +982,10 @@ class ApiClient(private val token: String) {
         }
         // найденная колода: число на экране обязано подходить, а при «нет клана» игрок не должен быть в клане
         deck?.let { dk ->
-            val wrongNum = shown != null && !strictFits(shown, parseStats(getOrNull("/players/${enc(tag ?: "")}")))
+            val wrongNum = shown != null && parseStats(getOrNull("/players/${enc(tag ?: "")}")).let { st ->
+                !strictFits(shown, st) && !(!noClan && noMedals(shown, st) &&
+                    sameNickClan(dk.optString("player"), dk.optString("clan"), nicks + used, clans))
+            }
             val hasClan = dk.optString("clan").let { it.isNotBlank() && it != "—" && !TextUtil.isNoClan(listOf(it)) }
             if (wrongNum || (noClan && hasClan)) { found = emptyList(); deck = null; tag = null }
         }
@@ -983,7 +1020,10 @@ class ApiClient(private val token: String) {
                 for (part in l.take(40).chunked(10)) {
                     if (cancelled || System.currentTimeMillis() >= end) break
                     val futs = part.map { c -> orch.submit(Callable<Boolean?> {
-                        try { strictFits(shown, parseStats(getOrNull("/players/${enc(c.tag)}"))) } catch (_: Exception) { null }
+                        try {
+                            val st = parseStats(getOrNull("/players/${enc(c.tag)}"))
+                            strictFits(shown, st) || (!noClan && noMedals(shown, st) && sameNickClan(c.name, c.clan, nicks + used, clans))
+                        } catch (_: Exception) { null }
                     }) }
                     part.forEachIndexed { i, c ->
                         val fit = try { futs[i].get(maxOf(1L, end - System.currentTimeMillis()), TimeUnit.MILLISECONDS) } catch (_: Exception) { null }
